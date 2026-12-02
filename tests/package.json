@@ -1,0 +1,11 @@
+{
+  "dependencies": {
+    "jsdom": "^29.1.1"
+  },
+  "scripts": {
+    "check": "node check_ui.js && node check_responsive.js",
+    "check:ui": "node check_ui.js",
+    "check:responsive": "node check_responsive.js",
+    "check:shots": "node shoot.js"
+  }
+}

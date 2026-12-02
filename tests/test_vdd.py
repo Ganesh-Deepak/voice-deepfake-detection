@@ -1,0 +1,251 @@
+"""Every number the course quotes about its own code, asserted.
+
+    python tests/test_vdd.py        (or: python -m pytest tests/test_vdd.py)
+
+Grouped by chapter. A failing test means a chapter is wrong, not just the code.
+"""
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from vdd.dsp import *          # noqa: E402,F401
+from vdd.metrics import *      # noqa: E402,F401
+from vdd.models import *       # noqa: E402,F401
+from vdd.ssm import *          # noqa: E402,F401
+
+close = lambda a, b, tol=1e-2: abs(a - b) <= tol
+
+
+# ---------------------------------------------------------------- Ch 00
+def test_ch00_aliasing():
+    assert alias_frequency(7000, 10000) == 3000
+    assert alias_frequency(9000, 16000) == 7000
+    assert alias_frequency(12000, 16000) == 4000
+    assert alias_frequency(25000, 16000) == 7000
+
+
+def test_ch00_sqnr():
+    assert close(sqnr_theory_db(8), 49.93) and close(sqnr_theory_db(16), 98.09) and close(sqnr_theory_db(24), 146.26)
+    x = sample_sine(997, 48000, 48000)
+    assert close(sqnr_db(x, quantize(x, 16)), 98.06, 0.05)
+    assert close(sqnr_db(x, quantize(x, 8)), 49.12, 0.05)
+
+
+def test_ch00_decibels_and_bytes():
+    assert close(db(2), 3.01) and close(20 * np.log10(2), 6.02)
+    assert 16000 * 2 == 32000 and close(64600 / 16000, 4.0375, 1e-9)
+
+
+def test_ch00_mulaw():
+    assert list(mu_law_encode(np.array([0.0, 0.01, 0.1, 0.5, 1.0]))) == [128, 157, 203, 239, 255]
+
+
+# ---------------------------------------------------------------- Ch 02
+def test_ch02_convolution_and_filters():
+    assert np.allclose(convolve(np.array([1, 2, 3.]), np.array([1, -1.])), [1, 1, 1, -3])
+    g = lambda f: 20 * np.log10(abs(freq_response(np.array([1, -0.97]), None, np.array([2 * np.pi * f / 16000]))[0]))
+    assert close(g(100), -26.21) and close(g(1000), -8.28) and close(g(4000), 2.88) and close(g(8000), 5.89)
+    assert close(20 * np.log10(abs(freq_response(np.array([1, -0.97]), None, np.array([0.0]))[0])), -30.46)
+    H = np.abs(freq_response(np.ones(4) / 4, None, np.array([0, np.pi / 2, np.pi])))
+    assert np.allclose(H, [1, 0, 0], atol=1e-12)
+    assert np.allclose(iir_filter(np.array([0.1]), np.array([1, -0.9]), np.r_[1, np.zeros(4)]),
+                       [0.1, 0.09, 0.081, 0.0729, 0.06561])
+
+
+# ---------------------------------------------------------------- Ch 03
+def test_ch03_dft():
+    X = dft(np.array([1., 2, 0, -1]))
+    assert np.allclose(X, [2, 1 - 3j, 0, 1 + 3j])
+    assert close(np.sum(np.abs(X) ** 2) / 4, 6.0, 1e-12)
+    r = np.random.default_rng(0).standard_normal(16)
+    assert np.allclose(fft_radix2(r), np.fft.fft(r))
+    assert bin_hz(1, 16000, 512) == 31.25
+    assert fft_flops(512) == (262144, 2304.0) and close(262144 / 2304, 113.78)
+
+
+def test_ch03_leakage():
+    on = np.abs(np.fft.rfft(sample_sine(1000.0, 16000, 512))) ** 2
+    off = np.abs(np.fft.rfft(sample_sine(1015.625, 16000, 512))) ** 2
+    assert close(on[32] / on.sum(), 1.0, 1e-9)
+    assert close((off[32] + off[33]) / off.sum(), 0.811, 0.002)
+
+
+# ---------------------------------------------------------------- Ch 04
+def test_ch04_windows():
+    assert np.allclose(hann(400), 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(400) / 400))
+    m = {k: window_metrics(w) for k, w in (("rect", np.ones(400)), ("hann", hann(400)), ("hamming", hamming(400)))}
+    assert close(m["rect"]["sidelobe_db"], -13.26) and close(m["hann"]["sidelobe_db"], -31.47) \
+        and close(m["hamming"]["sidelobe_db"], -42.67)
+    assert m["rect"]["null_bins"] == 1.0 and m["hann"]["null_bins"] == 2.0
+
+
+def test_ch04_frames_and_stft():
+    assert n_frames(16000, 512, 160) == 101 and n_frames(16000, 400, 160, center=False) == 98
+    assert n_frames(64600, 512, 160) == 404
+    x = np.random.default_rng(1).standard_normal(16000)
+    S = stft(x)
+    assert S.shape == (257, 101)
+    assert np.max(np.abs(istft(S, 512, 160, 400, 16000) - x)) < 1e-10
+
+
+def test_ch04_cola():
+    w, acc = hann(400), np.zeros(4000)
+    for t in range(0, 3600, 200):
+        acc[t:t + 400] += w
+    assert np.allclose(acc[1000:2000], 1.0)
+
+
+# ---------------------------------------------------------------- Ch 05
+def test_ch05_mel():
+    assert close(float(hz_to_mel_htk(1000)), 1000.0, 0.02) and close(float(hz_to_mel_htk(8000)), 2840.02)
+    assert close(float(hz_to_mel_slaney(1000)), 15.0, 1e-9)
+    fb = mel_filterbank(80, 512, 16000)
+    assert fb.shape == (80, 257)
+    assert (fb > 0).sum(1)[0] == 1 and (fb > 0).sum(1)[-1] == 17
+    assert np.sum((mel_filterbank(128, 512, 16000) > 0).sum(1) == 0) == 1    # one empty filter
+    assert np.allclose(dct2_ortho(40) @ dct2_ortho(40).T, np.eye(40))
+    x = sample_sine(440, 16000, 16000)
+    assert mfcc(x).shape == (13, 101) and log_mel(x).shape == (80, 101) and lfcc(x).shape == (20, 101)
+    assert np.allclose(deltas(np.arange(10.)[None, :] ** 2)[0, 2:8], [4, 6, 8, 10, 12, 14])
+
+
+# ---------------------------------------------------------------- Ch 06
+def test_ch06_cqt():
+    p = cqt_params(15.625, 8000, 96, 16000)
+    assert p["n_bins"] == 864 and close(p["Q"], 138.0, 0.01)
+    assert p["Nk"][0] == 141312 and p["Nk"][-1] == 278
+    X = cqt_naive(sample_sine(440, 16000, 8000), 16000, 110, 4000, 12, 512)
+    assert X.shape == (63, 16) and np.argmax(np.abs(X[:, 8])) == 24
+
+
+# ---------------------------------------------------------------- Ch 07
+def test_ch07_lpc():
+    y = source_filter_vowel(120, [(700, 80), (1220, 90), (2600, 120)], 16000, 4000)
+    a, E, ks = levinson(autocorr(y[1000:1400] * hamming(400), 12), 12)
+    f = lpc_formants(a, 16000)
+    assert close(f[0], 713, 15) and close(f[1], 1219, 15) and close(f[2], 2588, 20)
+    assert np.all(np.abs(ks) < 1)
+
+
+# ---------------------------------------------------------------- Ch 09
+def test_ch09_metrics():
+    b = np.array([2.1, 1.7, 0.9, 0.4, 1.3]); s = np.array([-1.2, 0.5, -0.3, 1.0, -2.0, 0.1, -0.8, 0.2])
+    assert close(eer(b, s)[0], 0.225, 1e-12)
+    bb, ss_ = gaussian_scores(20000, 20000, 3.0, 0)
+    assert close(eer(bb, ss_)[0], 0.0656, 1e-3)
+    assert close(dcf_beta(), 1.9, 1e-12)
+    d = 3.0
+    assert close(cllr(np.zeros(5), np.zeros(5)), 1.0, 1e-12)
+    assert close(cllr(d * bb - d * d / 2, d * ss_ - d * d / 2), 0.241, 1e-3)
+    assert close(act_dcf(bb, ss_), 0.742, 1e-3) and close(min_dcf(bb, ss_), 0.178, 1e-3)
+    C1, C2 = tdcf_constants(0.0, 0.0, 1.0)
+    assert close(C1, 0.9405, 1e-12) and close(C2, 0.5, 1e-12)
+
+
+# ------------------------------------------------------------ Ch 10-12
+def test_ch10_losses():
+    assert close(float(focal_loss(np.array(0.9))), 0.00105, 1e-5)
+    assert close(float(-np.log(0.9)), 0.1054, 1e-4)
+    logits = np.array([[2.0, 0.0], [0.0, 1.0], [1.0, 1.0]]); y = np.array([0, 1, 1])
+    assert close(weighted_ce(logits, y, np.array([0.1, 0.9])), 0.4834, 1e-3)
+    assert close(weighted_ce(logits, y, np.array([1.0, 1.0])), 0.3778, 1e-3)
+    assert close(float(focal_loss(np.array(0.6))), 0.0817, 1e-4)
+
+
+def test_ch11_conv_arith():
+    assert conv_out_len(64600, 129) == 64472
+    assert receptive_field(W2V_KERNELS, W2V_STRIDES) == (400, 320)
+    assert max_feature_map(np.arange(8.).reshape(1, 4, 2)).shape == (1, 2, 2)
+
+
+def test_ch12_attention_shapes():
+    r = np.random.default_rng(0)
+    x = r.normal(size=(2, 5, 8)); W = [r.normal(size=(8, 8)) for _ in range(4)]
+    o, A = mha(x, *W, H=2)
+    assert o.shape == (2, 5, 8) and A.shape == (2, 2, 5, 5) and np.allclose(A.sum(-1), 1)
+
+
+# ------------------------------------------------------------ Ch 13-16
+def test_ch13_w2v_frames():
+    assert w2v_frames(16000) == 49 and w2v_frames(64600) == 201 and w2v_frames(66800) == 208
+    assert w2v_frame_lengths(64600) == [64600, 12919, 6459, 3229, 1614, 806, 403, 201]
+    assert w2v_frames(400) == 1 and w2v_frames(399) == 0
+
+
+def test_ch14_param_counts():
+    assert close(w2v_model_params(768, 12, 3072, False, "group")["total"] / 1e6, 94.37)
+    p = w2v_model_params(1024, 24, 4096, True, "layer")
+    assert p["total"] == 315438720 and p["per_layer"] == 12596224
+    assert close(w2v_model_params(1280, 48, 5120, True, "layer")["total"] / 1e6, 962.50)
+    assert close(w2v_model_params(1920, 48, 7680, True, "layer")["total"] / 1e6, 2159.26)
+
+
+# ------------------------------------------------------------ Ch 17-19
+def test_ch17_aasist_trace():
+    t = dict(aasist_trace())
+    assert t["residual block 6"] == ("B", 64, 23, 29)
+    assert t["GAT-S + pool 0.5"] == ("B", 11, 64) and t["GAT-T + pool 0.7"] == ("B", 20, 64)
+    assert t["readout [Tmax,Tavg,Smax,Savg,master]"] == ("B", 160)
+
+
+def test_ch18_mhfa():
+    r = np.random.default_rng(0)
+    L, B, T, F, D, H = 25, 2, 201, 1024, 128, 64
+    hid = r.normal(size=(L, B, T, F)).astype(np.float32)
+    c, A = mhfa(hid, r.normal(size=L), r.normal(size=L), r.normal(size=(F, D)) * .03,
+                r.normal(size=(F, D)) * .03, r.normal(size=(D, H)))
+    assert c.shape == (B, H * D) and A.shape == (B, T, H) and np.allclose(A.sum(1), 1)
+
+
+def test_ch19_conformer_tcm():
+    c = conformer_block_params(144)
+    assert c["total"] == 552672
+    assert conformer_block_params(144, tcm=True)["tcm_extra"] == 5976
+    assert xlsr_conformer_backend_params() == 2358724
+    assert xlsr_conformer_backend_params(tcm=True) - xlsr_conformer_backend_params() == 23904
+    r = np.random.default_rng(0)
+    B, N, D, H = 2, 202, 144, 4
+    out = tcm_attention(r.normal(size=(B, N, D)), r.normal(size=(D, 3 * D)) * .05, r.normal(size=(D, D)) * .05,
+                        r.normal(size=(D // H, D)) * .1, np.zeros(D), np.zeros((H, D)), H)
+    assert out.shape == (B, N, D)
+
+
+# ------------------------------------------------------------ Ch 20-21
+def test_ch20_ssm_equivalences():
+    r = np.random.default_rng(0)
+    T, dk, dv = 7, 4, 3
+    q, k, v = r.normal(size=(T, dk)), r.normal(size=(T, dk)), r.normal(size=(T, dv))
+    af, ab, de = r.uniform(.5, .99, T), r.uniform(.5, .99, T), r.normal(size=T)
+    assert np.allclose(ssd_recurrent(q, k, v, af)[0], ssd_matrix(q, k, v, af))
+    assert np.allclose(hydra_matrix(q, k, af, ab, de) @ v, hydra_apply(q, k, v, af, ab, de))
+    assert np.allclose(np.diag(add_bidirectional_matrix(q, k, af, ab)), 2 * np.sum(q * k, 1))
+    A = -np.array([0.5, 1.0, 2.0]); Ab, Bb = zoh(A, np.ones(3), 0.1); C = np.array([1., -1, .5])
+    u = r.normal(size=20)
+    assert np.allclose(lti_recurrent(Ab, Bb, C, u)[0], np.convolve(u, lti_kernel(Ab, Bb, C, 20))[:20])
+    assert np.allclose(Ab, [0.95122942, 0.90483742, 0.81873075])
+
+
+def test_ch20_delta_rule():
+    k2 = np.array([[1, 0, 0, 0], [1, 0, 0, 0.]]); v2 = np.array([[1., 0], [0, 1.]])
+    assert np.allclose(gated_delta_recurrent(k2, k2, v2, np.ones(2), np.ones(2))[0][-1], [0, 1])
+    assert np.allclose(ssd_recurrent(k2, k2, v2, np.ones(2))[0][-1], [1, 1])
+    T, D, N = 5, 3, 4
+    r = np.random.default_rng(1)
+    y, hs = selective_scan(r.normal(size=(T, D)), np.abs(r.normal(size=(T, D))), -np.abs(r.normal(size=(D, N))),
+                           r.normal(size=(T, N)), r.normal(size=(T, N)), np.ones(D))
+    assert y.shape == (T, D) and hs.shape == (T, D, N)
+    assert ssm_state_bytes(256, 16) == 16384
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    bad = 0
+    for f in fns:
+        try:
+            f(); print("PASS", f.__name__)
+        except AssertionError as e:
+            bad += 1; print("FAIL", f.__name__, e)
+    print(f"\n{len(fns) - bad}/{len(fns)} passed")
+    sys.exit(1 if bad else 0)
