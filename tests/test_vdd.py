@@ -246,7 +246,10 @@ def test_ch12_attention_shapes():
 def test_ch13_w2v_frames():
     assert w2v_frames(16000) == 49 and w2v_frames(64600) == 201 and w2v_frames(66800) == 208
     assert w2v_frame_lengths(64600) == [64600, 12919, 6459, 3229, 1614, 806, 403, 201]
-    assert w2v_frames(400) == 1 and w2v_frames(399) == 0
+    assert w2v_frames(400) == 1 and w2v_frames(399) == 0 and w2v_frames(48000) == 149
+    assert close(1 - (1 - 0.065) ** 10, 0.489, 1e-3) and 320 ** 2 == 102400
+    assert close(np.log(1 + 100 * np.exp(-3)), 1.79, 1e-2) and close(np.log(101), 4.62, 1e-2)
+    assert w2v_feature_encoder_params(False, "group") == 4200448 and w2v_feature_encoder_params(True, "layer") == 4210176
 
 
 def test_ch14_param_counts():

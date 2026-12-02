@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 13 — wav2vec 2.0: The Template</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>13 · wav2vec 2.0: The Template</h1>
+<p class="lead">Every strong detector in Part IV starts with the same thing: a speech encoder pre-trained on hundreds of
+thousands of hours of unlabelled audio. XLS-R, MMS, HuBERT and WavLM all share wav2vec 2.0's architecture almost layer for layer;
+they differ in data and in the pre-training objective. This chapter builds wav2vec 2.0 completely: the convolutional feature
+encoder that turns samples into 20 ms frames, the masking, the product quantizer that makes discrete targets, the contrastive loss
+that ties them together, and the exact shape of every tensor from a 64,600-sample crop to the 25 hidden states a detector reads.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; the 7-layer conv stack, receptive fields<br><a href="ch12-transformer.html">Ch&nbsp;12</a> &mdash; transformer layers, conv positional embedding<br><a href="ch04-stft.html">Ch&nbsp;04</a> &mdash; 25 ms windows, hops, framing<div class="sep"></div><span class="k">Leads to</span><a href="ch14-xlsr-mms.html">Ch&nbsp;14</a> &mdash; the same model at 128–1,406 languages<br><a href="ch15-hubert-wavlm.html">Ch&nbsp;15</a> &mdash; the same model with a different objective<br><a href="ch16-ssl-frontend.html">Ch&nbsp;16</a> &mdash; using it in a detector<div class="sep"></div><span class="k">Why this chapter</span>When a paper says "XLSR front end", this is the network it means, and this is where the (B, 201, 1024) tensor comes from.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">A seven-layer 1-D CNN (512 channels, kernels 10,3,3,3,3,2,2, strides 5,2,2,2,2,2,2) turns a
+16 kHz waveform into latent frames z every 20 ms, each seeing 25 ms: 64,600 samples become 201 frames. The frames are projected
+to D (768 Base, 1024 Large), a random ~49% of them are replaced by a learned mask vector, a 128-tap grouped convolution adds relative
+position, and a transformer stack produces contextual frames c. Separately, a product quantizer maps each unmasked z to a discrete code
+by picking one of V = 320 entries in each of G = 2 codebooks with a straight-through Gumbel softmax (102,400 possible codes). The loss
+asks each masked position's c<sub>t</sub> to pick out its own quantized target q<sub>t</sub> among 100 distractors from the same utterance
+by cosine similarity at temperature 0.1, plus a diversity term (weight 0.1) that keeps all codebook entries in use. Nothing in this
+objective mentions phonemes or speakers, yet the layers learn both, at different depths. A detector discards the quantizer and the loss
+and keeps the encoder: (B, N) → 25 hidden states of shape (B, T, 1024) for a 24-layer model.</p>
+</div>
+
+<h2>13.1 · The architecture at a glance</h2>
+
+<pre><code class="nohl">waveform x                     (B, N)          16 kHz, zero-mean/unit-variance normalised per clip (Large)
+ └ feature encoder: 7 × Conv1d(512), GELU, norm              (B, 512, T)     T = 201 for N = 64,600
+    transpose                                                (B, T, 512)
+ └ feature projection: LayerNorm(512), Linear(512 → D), dropout (B, T, D)    D = 768 (Base) / 1024 (Large)
+ └ [pre-training only] mask ~49% of frames with a learned vector (D,)
+ └ positional conv: Conv1d(D, D, k=128, groups=16) + GELU, added  (B, T, D)
+ └ transformer: L layers (12 Base / 24 Large)                (B, T, D) each
+ └ [pre-training only] quantizer on z → q (B, T, f); contrastive loss on masked positions</code></pre>
+
+<h2>13.2 · The feature encoder, layer by layer</h2>
+
+<div data-viz="w2v"></div>
+
+<p>From Chapter 11's formulas the encoder has a receptive field of 400 samples (25 ms) and a stride of 320 samples (20 ms): the
+paper's "49 Hz" frame rate is 16,000/320 = 50 frames per second less the edge frames lost to valid convolutions. For the standard crop:</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>layer</th><th class="num">kernel, stride</th><th class="num">output length (N = 64,600)</th><th class="num">receptive field (samples)</th><th class="num">jump</th></tr></thead>
+<tbody>
+<tr><td>input</td><td class="num"></td><td class="num">64,600</td><td class="num">1</td><td class="num">1</td></tr>
+<tr><td>conv 0</td><td class="num">10, 5</td><td class="num">12,919</td><td class="num">10</td><td class="num">5</td></tr>
+<tr><td>conv 1</td><td class="num">3, 2</td><td class="num">6,459</td><td class="num">20</td><td class="num">10</td></tr>
+<tr><td>conv 2</td><td class="num">3, 2</td><td class="num">3,229</td><td class="num">40</td><td class="num">20</td></tr>
+<tr><td>conv 3</td><td class="num">3, 2</td><td class="num">1,614</td><td class="num">80</td><td class="num">40</td></tr>
+<tr><td>conv 4</td><td class="num">3, 2</td><td class="num">806</td><td class="num">160</td><td class="num">80</td></tr>
+<tr><td>conv 5</td><td class="num">2, 2</td><td class="num">403</td><td class="num">240</td><td class="num">160</td></tr>
+<tr><td>conv 6</td><td class="num">2, 2</td><td class="num"><b>201</b></td><td class="num"><b>400</b></td><td class="num"><b>320</b></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The two configurations normalise differently, and the difference shows up in Chapter 16:</p>
+<ul>
+<li><b>Base</b> (<code>feat_extract_norm="group"</code>, no conv bias): a GroupNorm with 512 groups (one channel per group, i.e. each channel
+normalised over time per clip) after the <b>first</b> conv only; post-LN transformer.</li>
+<li><b>Large / XLS-R / MMS / HuBERT Large / WavLM Large</b> (<code>feat_extract_norm="layer"</code>): a LayerNorm over the 512 channels after
+<b>every</b> conv; pre-LN ("stable layer norm") transformer with a final LayerNorm.</li>
+</ul>
+
+<p>The encoder is a learned, strided filter bank. Its first layer (512 filters of 10 taps at stride 5) is far shorter than a sinc filter
+or an STFT window; frequency selectivity is built up across layers. It is also where much of the compute is: the first layer runs on
+12,919 positions.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · the feature encoder">
+  <div class="qitem" data-answer="2">
+    <div class="qq">How many frames does the encoder produce for a 3 s clip at 16 kHz?</div>
+    <div class="opts"><div class="opt">150</div><div class="opt">300</div><div class="opt">149</div><div class="opt">151</div></div>
+    <div class="expl"><b>Answer: 149.</b> 48,000 → 9,599 → 4,799 → 2,399 → 1,199 → 599 → 299 → 149. In general T ≈ ⌊(N − 400)/320⌋ + 1 = ⌊47,600/320⌋ + 1 = 149 (the exact chain can differ by one at some lengths; use <code>w2v_frames</code>). 150 is N/320.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A detector feeds 48 kHz audio into wav2vec 2.0 without resampling. What does each frame now represent?</div>
+    <div class="opts"><div class="opt">400 samples = 8.3 ms of audio at 6.7 ms spacing, with every learned filter responding at 3× the frequency it was trained for</div><div class="opt">The same 25 ms</div><div class="opt">It raises an error</div><div class="opt">75 ms of audio</div></div>
+    <div class="expl"><b>Answer.</b> Convolutions count samples, not seconds. Nothing errors; the model silently sees time-compressed, pitch-shifted input. Always resample to 16 kHz (Chapter 0).</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Where is the GroupNorm in wav2vec 2.0 Base, and what does it normalise over?</div>
+    <div class="opts"><div class="opt">After every conv, over channels</div><div class="opt">In the transformer</div><div class="opt">Before the first conv, over samples</div><div class="opt">After the first conv only; 512 groups means each channel is normalised over time within the clip</div></div>
+    <div class="expl"><b>Answer.</b> GroupNorm(512, 512) is per-channel instance normalisation over the time axis. It removes each channel's mean and scale per clip, which also removes some level information the detector might otherwise use.</div>
+  </div>
+</div>
+
+<h2>13.3 · Masking</h2>
+
+<p>During pre-training, a proportion of frames is masked <b>after</b> the projection and <b>before</b> the transformer: each frame is
+chosen as a span start with probability p = 0.065, and the M = 10 frames from each start are replaced by a single learned vector
+(shape (D,), shared by all masked positions). The fraction of masked frames follows from the independence of starts: a frame is
+unmasked only if none of the 10 positions that could cover it started a span,</p>
+
+<div class="mathblock">
+P(masked) = 1 − (1 − p)<sup>M</sup> = 1 − 0.935<sup>10</sup> = 0.489
+<span class="lbl">the paper's "approximately 49%"; overlapping spans give a mean span length of 14.7 frames (299 ms). Simulated on 201-frame crops: 48.1% (edge effects)</span>
+</div>
+
+<p>The transformer therefore has to reconstruct information about half of the frames from context, which forces it to model speech
+structure over hundreds of milliseconds. In the released configs, <code>mask_time_prob</code> is 0.05 for Base and 0.075 for Large/XLS-R/MMS
+(in Hugging Face this parameter approximates the fraction of frames masked, in spans of <code>mask_time_length</code> = 10; fine-tuning
+recipes use it as SpecAugment-style augmentation). Detectors disable masking when extracting features, as the SSL-AASIST and TCM code do with <code>mask=False</code>.</p>
+
+<h2>13.4 · The product quantizer</h2>
+
+<p>The training targets are discrete codes computed from the unmasked latent frames z<sub>t</sub> (the conv encoder's output). Product
+quantization uses G codebooks of V entries; each entry is a vector of size d/G:</p>
+
+<ol>
+<li>A linear layer maps z<sub>t</sub> to G × V logits: 2 × 320 = 640 per frame.</li>
+<li>In each group, choose one entry with a <b>Gumbel softmax</b>: add Gumbel noise n = −log(−log u), divide by a temperature τ, take the
+arg max in the forward pass, and use the softmax's gradient in the backward pass (straight-through). τ is annealed from 2 down to 0.5 (Base)
+or 0.1 (Large) by a factor 0.999995 per update.</li>
+<li>Concatenate the G chosen entries and project linearly to the target q<sub>t</sub> of size f.</li>
+</ol>
+
+<div class="mathblock">
+p<sub>g,v</sub> = <span class="frac"><span class="n">exp((l<sub>g,v</sub> + n<sub>v</sub>)/τ)</span><span class="d"><span class="op">Σ</span><sub>k</sub> exp((l<sub>g,k</sub> + n<sub>k</sub>)/τ)</span></span>,&nbsp;&nbsp;&nbsp; possible codes: V<sup>G</sup> = 320<sup>2</sup> = 102,400
+<span class="lbl">entries are 128-d (Base) or 384-d (Large) per group; the released configs list codevector_dim 256 (Base) and 768 (Large/XLS-R 300M), the concatenation</span>
+</div>
+
+<p>Two groups of 320 cost 640 logits but can express 102,400 codes, the point of product quantization. The codes learned this way
+correlate with phonetic units, though they are not phonemes.</p>
+
+<h2>13.5 · The contrastive and diversity losses</h2>
+
+<p>For each <b>masked</b> time step t, the model sees its contextual output c<sub>t</sub> (from the transformer, after a projection) and a candidate
+set Q<sub>t</sub> containing the true target q<sub>t</sub> and K = 100 distractors drawn uniformly from other masked steps of the same utterance:</p>
+
+<div class="mathblock">
+L<sub>m</sub> = −log <span class="frac"><span class="n">exp(sim(c<sub>t</sub>, q<sub>t</sub>)/κ)</span><span class="d"><span class="op">Σ</span><sub>q̃ ∈ Q<sub>t</sub></sub> exp(sim(c<sub>t</sub>, q̃)/κ)</span></span>,&nbsp;&nbsp; sim = cosine,&nbsp; κ = 0.1
+<br>
+L<sub>d</sub> = <span class="frac"><span class="n">1</span><span class="d">GV</span></span> <span class="op">Σ</span><sub>g</sub> −H(p̄<sub>g</sub>),&nbsp;&nbsp;&nbsp; L = L<sub>m</sub> + α L<sub>d</sub>,&nbsp; α = 0.1
+<span class="lbl">a 101-way classification per masked frame; p̄<sub>g</sub> is the codebook usage averaged over a batch (no noise, no temperature)</span>
+</div>
+
+<p>Because distractors come from the same utterance, the model cannot win by recognising the speaker or the channel (all candidates share
+them); it has to identify <i>which</i> sound occurred <i>where</i>. The diversity term stops the quantizer from collapsing onto a few codes,
+which would make the task trivial. Pre-training cost, for scale: the Large model was trained for 250k updates on LibriSpeech (2.3 days on
+128 V100s) and 600k on LibriVox (5.2 days), with Adam, 8% warm-up to a peak of 3 × 10<sup>−4</sup> and linear decay.</p>
+
+<div class="box intuition">
+<span class="t">Why this objective helps a deepfake detector</span>
+<p style="margin-bottom:0">To predict masked frames, the network has to model what natural speech in context sounds like: how spectra evolve,
+how one sound follows another, how voices and rooms colour everything. Its intermediate layers become a dense description of "how this
+frame fits natural speech", learned from far more data than any spoofing corpus. A detector fine-tunes that description to separate natural
+from generated. Nothing in pre-training ever saw a deepfake, which is exactly why the representation generalises better to unseen attacks than
+features learned only from ASVspoof's few generators.</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · pre-training">
+  <div class="qitem" data-answer="1">
+    <div class="qq">Why are the distractors sampled from the same utterance rather than from other clips?</div>
+    <div class="opts"><div class="opt">It is faster</div><div class="opt">Same-utterance distractors share speaker, channel and recording conditions, so the model must discriminate by phonetic content and timing rather than by voice or microphone</div><div class="opt">Other clips may be in another language</div><div class="opt">To keep the batch size small</div></div>
+    <div class="expl"><b>Answer.</b> Cross-utterance negatives could be rejected on speaker identity alone, an easy shortcut that would teach less about speech structure.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">With G = 2 codebooks of V = 320 entries, how many logits does the quantizer compute per frame, and how many distinct codes can it emit?</div>
+    <div class="opts"><div class="opt">640 logits; 102,400 codes</div><div class="opt">102,400 logits; 102,400 codes</div><div class="opt">320 logits; 640 codes</div><div class="opt">640 logits; 640 codes</div></div>
+    <div class="expl"><b>Answer.</b> G·V = 640 logits, V<sup>G</sup> = 102,400 combinations. A single flat codebook with 102,400 entries would need 102,400 logits per frame.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">At κ = 0.1, the positive has cosine 0.8 and all 100 distractors have cosine 0.5. What is L<sub>m</sub>?</div>
+    <div class="opts"><div class="opt">0.2</div><div class="opt">4.62</div><div class="opt">0</div><div class="opt">1.79</div></div>
+    <div class="expl"><b>Answer: 1.79.</b> −log(e<sup>8</sup>/(e<sup>8</sup> + 100e<sup>5</sup>)) = log(1 + 100e<sup>−3</sup>) = log(5.98) = 1.79. 4.62 = log 101 is the loss when all 101 candidates tie. The loss is never 0 with finite similarities.</div>
+  </div>
+</div>
+
+<h2>13.6 · What a detector keeps, and the tensors it reads</h2>
+
+<p>For detection the quantizer, the projections for the loss and the masking are discarded. Calling the encoder with
+<code>output_hidden_states=True</code> (Hugging Face) or reading every layer's output (fairseq) returns L + 1 tensors: the input to the first
+transformer layer (after the positional convolution) and the output of each of the L layers.</p>
+
+<pre><code>from transformers import Wav2Vec2Model
+m = Wav2Vec2Model.from_pretrained("facebook/wav2vec2-xls-r-300m")
+out = m(x, output_hidden_states=True)          # x: (B, 64600), zero-mean unit-var per clip
+len(out.hidden_states)                         # 25 = 24 layers + the input embedding
+out.hidden_states[0].shape                     # (B, 201, 1024)
+H = torch.stack(out.hidden_states)             # (L+1, B, T, D) = (25, B, 201, 1024)
+out.last_hidden_state                          # (B, 201, 1024): hidden_states[-1] after the final LayerNorm</code></pre>
+
+<p>Shapes: <span class="shp">(<b data-axis="vocab">L</b>, <b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> = (25, B, 201, 1024). SSL-AASIST, XLSR-Conformer,
+TCM, XLSR-Mamba and XLSR-MamBo use the <b>last</b> layer only; MHFA and SLS-style backends use <b>all</b> of them (Chapters 16 and 18).</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>model</th><th class="num">layers</th><th class="num">D</th><th class="num">heads</th><th class="num">FFN</th><th class="num">encoder parameters (no quantizer)</th></tr></thead>
+<tbody>
+<tr><td>wav2vec 2.0 Base</td><td class="num">12</td><td class="num">768</td><td class="num">12 (config; the paper's text says 8)</td><td class="num">3,072</td><td class="num">94.37M</td></tr>
+<tr><td>wav2vec 2.0 Large (LV-60)</td><td class="num">24</td><td class="num">1,024</td><td class="num">16</td><td class="num">4,096</td><td class="num">315.44M</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Architecture from the Hugging Face configs; parameter counts computed by <code>w2v_model_params</code> (feature encoder 4.20M / 4.21M, positional conv
+4.72M / 8.39M, 7.09M / 12.60M per layer) and asserted in <code>test_ch14_param_counts</code>. The paper reports 95M and 317M including the quantizer and
+projection heads.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · using the encoder">
+  <div class="qitem" data-answer="2">
+    <div class="qq">torch.stack(out.hidden_states) for XLS-R 300M on a batch of 8 crops of 66,800 samples has shape:</div>
+    <div class="opts"><div class="opt">(24, 8, 208, 1024)</div><div class="opt">(25, 8, 201, 1024)</div><div class="opt">(25, 8, 208, 1024)</div><div class="opt">(8, 25, 208, 1024)</div></div>
+    <div class="expl"><b>Answer.</b> 66,800 samples (the XLSR-MamBo crop) give 208 frames; 25 hidden states (input embedding + 24 layers); stacking puts the layer axis first.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">Why do detector codebases call the SSL model with mask=False (or disable mask_time_prob)?</div>
+    <div class="opts"><div class="opt">Masking is only defined for Base models</div><div class="opt">Masking replaces about half the frames with a learned vector; at inference it would destroy evidence, and during fine-tuning it is an optional augmentation, not a requirement</div><div class="opt">Masking doubles the memory</div><div class="opt">Because the quantizer is removed</div></div>
+    <div class="expl"><b>Answer.</b> The mask vector hides the frame's content. Some fine-tuning recipes keep light masking as regularisation, but it must be off at test time.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Roughly how many encoder parameters sit in the 24 transformer layers of XLS-R 300M versus the conv feature encoder?</div>
+    <div class="opts"><div class="opt">302.3M versus 4.2M</div><div class="opt">150M versus 150M</div><div class="opt">4.2M versus 302.3M</div><div class="opt">300M versus 15M</div></div>
+    <div class="expl"><b>Answer.</b> 24 × 12.6M = 302.3M in the layers, 4.21M in the conv encoder; the rest is the projection (0.53M) and positional conv (8.39M). The conv encoder is tiny in parameters but expensive in compute because it runs at high time resolution.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Conv encoder: 7 layers, 512 ch, receptive field 400, stride 320: <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">N</b>)</span> → <span class="shp">(<b data-axis="batch">B</b>, 512, <b data-axis="time">T</b>)</span>, 64,600 → 201.</li>
+<li>Projection to D, conv positional embedding, L transformer layers. Base: post-LN, GroupNorm on conv 0. Large family: pre-LN, LayerNorm on every conv.</li>
+<li>Pre-training: mask ~49% (p = 0.065, M = 10); product quantizer G = 2 × V = 320 via Gumbel softmax; contrastive loss over 1 + 100 same-utterance candidates at κ = 0.1; diversity loss α = 0.1.</li>
+<li>Detectors keep the encoder, drop the rest, and read <span class="shp">(<b data-axis="vocab">L</b>, <b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> = (25, B, 201, 1024).</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">13.1</span><span class="ti">Recount the encoder</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Using only the config values, recompute the feature encoder's parameter count for Base (no conv bias, GroupNorm on layer 0) and Large (bias,
+LayerNorm on every layer). Check against <code>w2v_feature_encoder_params</code>.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Weights: 1·512·10 + 4·(512·512·3) + 2·(512·512·2) = 5,120 + 3,145,728 + 1,048,576 = 4,199,424. Base adds GroupNorm 1,024: 4,200,448. Large adds 7 × 512 biases
+(3,584) and 7 LayerNorms (7,168): 4,210,176.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">13.2</span><span class="ti">The masking distribution</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Simulate the span masking (start probability 0.065, span 10) on 1,000 sequences of 201 and 1,000 frames. Report the masked fraction and the
+distribution of contiguous masked-run lengths. Explain the difference from 1 − 0.935<sup>10</sup>.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>About 48.1% at T = 201 and closer to 48.9% at T = 1,000: frames near the start can be covered by fewer potential spans (edge effect). Runs merge when
+spans overlap, so the mean run is longer than 10 (the paper reports 14.7 frames).</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">13.3</span><span class="ti">Contrastive loss arithmetic</span><span class="lvl">essential</span></div>
+<div class="eb"><p>With κ = 0.1 and 100 distractors all at cosine 0.5, what positive cosine is needed for L<sub>m</sub> = 0.1? And what is L<sub>m</sub> if the positive is at 0.8? Why
+does the small κ matter?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>L = log(1 + 100·e<sup>(0.5 − s)/0.1</sup>). For L = 0.1: 100·e<sup>10(0.5 − s)</sup> = e<sup>0.1</sup> − 1 = 0.105, so s = 0.5 + ln(952)/10 = 1.186, impossible for a cosine: with
+100 equally close distractors the loss cannot fall to 0.1. At s = 0.8: log(1 + 100e<sup>−3</sup>) = 1.79. A small κ sharpens the softmax so cosine
+differences of 0.1 change probabilities by e<sup>1</sup>; with κ = 1 the model could barely express a preference.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">13.4</span><span class="ti">Predict, then measure: layer similarity</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Run XLS-R 300M on 50 bona fide and 50 spoofed clips. For each of the 25 hidden states, mean-pool over time and fit a logistic regression (5-fold).
+Predict which layers separate best, then measure.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Typically the lower-middle layers (roughly 3–12 of 24) separate best for spoofing, and the top layers, which specialise for the pre-training objective, less so.
+Chapter 16 discusses why, and why the best published systems nevertheless fine-tune the whole stack and read the last layer.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">13.5</span><span class="ti">Compute of the feature encoder</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>Count MACs per clip for the 7 conv layers on a 64,600-sample input and compare with the 24 transformer layers (24 × 12 × 1024² per frame for the
+linear parts, Chapter 12).</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Conv 0: 512 × 10 × 12,919 = 6.6 × 10<sup>7</sup>. Conv 1–4: 512² × 3 × (6,459 + 3,229 + 1,614 + 806) = 9.5 × 10<sup>9</sup>. Conv 5–6: 512² × 2 × (403 + 201) = 3.2 × 10<sup>8</sup>.
+Total ≈ 9.9 × 10<sup>9</sup> MACs. Transformer: 201 × 24 × 12 × 1024² ≈ 6.1 × 10<sup>10</sup> MACs. The conv encoder is about 14% of the compute with 1.3% of the parameters.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>A. Baevski, H. Zhou, A. Mohamed and M. Auli, "wav2vec 2.0: a framework for self-supervised learning of speech representations", NeurIPS 2020, <a href="https://arxiv.org/abs/2006.11477">arXiv:2006.11477</a> (§2–4 for every number above).</li>
+<li>E. Jang, S. Gu and B. Poole, "Categorical reparameterization with Gumbel-softmax", ICLR 2017 · H. Jégou, M. Douze and C. Schmid, "Product quantization for nearest neighbor search", <i>IEEE TPAMI</i> 2011.</li>
+<li>Hugging Face configs: <a href="https://huggingface.co/facebook/wav2vec2-base/blob/main/config.json">wav2vec2-base</a>, <a href="https://huggingface.co/facebook/wav2vec2-large-lv60/blob/main/config.json">wav2vec2-large-lv60</a>.</li>
+<li>A. Pasad, J.-C. Chou and K. Livescu, "Layer-wise analysis of a self-supervised speech representation model", ASRU 2021 (what each layer encodes).</li>
+<li>Reference code: <code>vdd/models.py</code> (w2v_frames, w2v_frame_lengths, w2v_feature_encoder_params, w2v_model_params) · tests: <code>tests/test_vdd.py</code> (test_ch13_w2v_frames, test_ch14_param_counts).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("13");</script>
+</body>
+</html>

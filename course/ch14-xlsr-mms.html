@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 14 — XLS-R and MMS: Scaling Across Languages</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>14 · XLS-R and MMS: Scaling Across Languages</h1>
+<p class="lead">"XLSR" in a detector's name almost always means one checkpoint: XLS-R 300M, a wav2vec 2.0 Large model pre-trained on
+436,000 hours of speech in 128 languages. MMS pushes the same recipe to 1,406 languages. Architecturally both are Chapter 13 with
+different widths and depths; what differs is the data, and the data is the reason these encoders are the default for anti-spoofing.
+This chapter gives the exact configurations, what scaling costs in memory and compute, and what multilingual, multi-domain
+pre-training plausibly buys a detector, with care to separate what is measured from what is argued.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch13-wav2vec2.html">Ch&nbsp;13</a> &mdash; the architecture and objective, unchanged here<div class="sep"></div><span class="k">Leads to</span><a href="ch16-ssl-frontend.html">Ch&nbsp;16</a> &mdash; plugging XLS-R into a detector<br><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; XLS-R with Mamba backends<div class="sep"></div><span class="k">Why this chapter</span>Choosing between 300M, 1B and 2B, or between XLS-R and MMS, is a cost decision you should be able to make with numbers.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in five sentences</span>
+<p style="margin-bottom:0">XLS-R (Babu et al. 2022) trains wav2vec 2.0 on 436K hours in 128 languages drawn from five corpora (parliament
+speech, audiobooks, crowd-recorded read speech, YouTube and telephone conversations), at three sizes: 0.3B (24 layers × 1024), 1B
+(48 × 1280) and 2B (48 × 1920), each for one million updates. MMS (Pratap et al. 2023) uses the same architecture on about 491K hours
+in 1,406 languages, adding 55K hours of religious-text readings in 1,362 languages; MMS-300M is layer-for-layer XLS-R 300M and MMS-1B
+matches XLS-R 1B. The encoders (without quantizer) have 315.4M, 962.5M and 2,159.3M parameters; fine-tuning the 300M model with Adam in
+fp32 needs about 5 GB for weights, gradients and optimiser state alone, and its 24-layer forward pass on a 4 s crop costs about 125 GFLOPs.
+Nearly every system in Chapters 17–21 uses XLS-R 300M, fine-tuned end to end, reading its last layer. Diversity of recording conditions
+and languages is the commonly argued reason it generalises better than English-only encoders; individual papers measure this for their
+own setups, and the gap varies.</p>
+</div>
+
+<h2>14.1 · The data</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>corpus (XLS-R)</th><th class="num">hours</th><th class="num">languages</th><th>what it sounds like</th></tr></thead>
+<tbody>
+<tr><td>VoxPopuli (VP-400K)</td><td class="num">372K</td><td class="num">23</td><td>European Parliament speeches: microphones, rooms, interpretation</td></tr>
+<tr><td>Multilingual LibriSpeech (MLS)</td><td class="num">~50K (44K English)</td><td class="num">8</td><td>read audiobooks, home recordings</td></tr>
+<tr><td>CommonVoice (Dec 2020)</td><td class="num">~7K</td><td class="num">60</td><td>crowd-sourced read sentences, varied consumer microphones</td></tr>
+<tr><td>VoxLingua107</td><td class="num">6.6K</td><td class="num">107</td><td>YouTube audio, compressed, varied</td></tr>
+<tr><td>BABEL</td><td class="num">~1K</td><td class="num">17</td><td>conversational telephone speech</td></tr>
+<tr><td><b>total</b></td><td class="num"><b>436K</b></td><td class="num"><b>128</b></td><td></td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">From §3 of Babu et al. 2022. Corpora and languages are upsampled during training so that low-resource ones are seen often enough.</p>
+
+<p>MMS keeps these corpora (with newer versions of some) and adds <b>MMS-lab-U</b>, 55K hours of New Testament readings in 1,362
+languages, for about 491K hours in 1,406 languages. Its labelled data (MMS-lab: 44.7K hours, 1,107 languages) and unlabelled data
+(MMS-unlab: 7.7K hours, 3,809 languages) serve its ASR, language-identification and TTS models.</p>
+
+<div class="box warn">
+<span class="t">What the data does not contain</span>
+<p style="margin-bottom:0">Neither corpus set includes deliberately synthesised speech. The encoder has never been asked to tell real from
+fake; whatever helps detection is a by-product of modelling natural speech under many conditions. Some sources (YouTube, compressed
+audio) may contain processed or synthetic segments incidentally, but nothing is labelled.</p>
+</div>
+
+<h2>14.2 · The three sizes</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>model</th><th class="num">layers</th><th class="num">D</th><th class="num">heads (d<sub>h</sub>)</th><th class="num">FFN</th><th class="num">encoder params</th><th class="num">hidden states for 4 s, fp32</th></tr></thead>
+<tbody>
+<tr><td>XLS-R 300M / MMS-300M</td><td class="num">24</td><td class="num">1024</td><td class="num">16 (64)</td><td class="num">4096</td><td class="num">315.44M</td><td class="num">25 × 201 × 1024 → 20.6 MB</td></tr>
+<tr><td>XLS-R 1B / MMS-1B</td><td class="num">48</td><td class="num">1280</td><td class="num">16 (80)</td><td class="num">5120</td><td class="num">962.50M</td><td class="num">49 × 201 × 1280 → 50.4 MB</td></tr>
+<tr><td>XLS-R 2B</td><td class="num">48</td><td class="num">1920</td><td class="num">16 (120)</td><td class="num">7680</td><td class="num">2,159.26M</td><td class="num">49 × 201 × 1920 → 75.6 MB</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Layer counts, widths and heads from the Hugging Face configs (all: conv encoder identical to Chapter 13, stable layer norm, mask_time_prob 0.075).
+Parameter counts computed by <code>w2v_model_params</code>, asserted in <code>test_ch14_param_counts</code>. The 300M model's 315,438,720 matches the Hugging Face
+<code>Wav2Vec2Model</code> count exactly.</p>
+
+<div class="example">
+<span class="t">Worked example: what it costs to fine-tune each size</span>
+<div class="step"><div class="i">1</div><div><b>Static memory</b> (weights + gradients + Adam m and v, fp32): 16 bytes per parameter. 300M: 5.0 GB; 1B: 15.4 GB; 2B: 34.5 GB. Mixed precision lowers activations, not optimiser state.</div></div>
+<div class="step"><div class="i">2</div><div><b>Forward compute</b> for a 201-frame crop, transformer only: 2T·L·12D² + 4T²·L·D ≈ 125 GFLOPs (300M), 389 GFLOPs (1B), 869 GFLOPs (2B). A backward pass costs about twice the forward, so one training step on a batch of 20 crops of the 300M model is about 20 × 3 × 125 ≈ 7.5 TFLOPs.</div></div>
+<div class="step"><div class="i">3</div><div><b>Activations</b> (Chapter 12, Exercise 12.4): about 340 MB per clip for 300M in fp32 for the transformer alone, scaling with L·D. Batch 20 is about 7 GB. This, not the parameters, is why SSL-AASIST trains with batch 14 and XLSR-MamBo with 32 in bf16.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · sizes and costs">
+  <div class="qitem" data-answer="1">
+    <div class="qq">XLS-R 1B reads a 66,800-sample crop. What is the shape of torch.stack(hidden_states)?</div>
+    <div class="opts"><div class="opt">(25, B, 208, 1280)</div><div class="opt">(49, B, 208, 1280)</div><div class="opt">(48, B, 201, 1280)</div><div class="opt">(49, B, 208, 1024)</div></div>
+    <div class="expl"><b>Answer.</b> 48 layers + input embedding = 49 states; 66,800 samples → 208 frames (the conv encoder is the same for all sizes); D = 1280.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">MMS-300M and XLS-R 300M have identical architectures. What should you expect when swapping one for the other in a detector?</div>
+    <div class="opts"><div class="opt">A shape error</div><div class="opt">Identical results</div><div class="opt">Nothing changes because detectors only use the conv encoder</div><div class="opt">No code changes; different weights trained on different data, so results must be re-measured, not assumed</div></div>
+    <div class="expl"><b>Answer.</b> Same config, same shapes, drop-in replacement; the learned representation differs. Whether more languages help depends on the target data. Detectors use the transformer layers, not only the conv encoder.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why does fine-tuning XLS-R 2B need more than 34.5 GB on a single GPU even at batch size 1?</div>
+    <div class="opts"><div class="opt">34.5 GB is weights, gradients and Adam state alone; activations, the CUDA workspace and the backend come on top</div><div class="opt">Because 2B uses 64 heads</div><div class="opt">Because of the quantizer</div><div class="opt">It does not; 34.5 GB is the whole cost</div></div>
+    <div class="expl"><b>Answer.</b> 16 bytes × 2.16B parameters is the static part. Sharded optimisers, 8-bit Adam, freezing layers or parameter-efficient methods (Chapter 16) reduce it. The quantizer is dropped for detection; heads are 16.</div>
+  </div>
+</div>
+
+<h2>14.3 · Why multilingual encoders help detection: the argument and the evidence</h2>
+
+<p>The argument has three parts, each reasonable, none a theorem:</p>
+<ol>
+<li><b>Coverage of conditions.</b> Five corpora span studio, parliament, home, phone and compressed web audio. A model that predicts masked
+frames well under all of them has learned how natural speech varies with channel, which helps it separate channel variation (common to
+real and fake) from synthesis artifacts.</li>
+<li><b>Coverage of voices and phonetics.</b> 128 languages put far more phonetic and prosodic variety into the representation than English
+read speech. Generated speech, which reproduces the statistics of its own training data, is more likely to fall outside the learned
+manifold of natural variation.</li>
+<li><b>Scale.</b> 436K hours is about 7.3× LibriLight's 60K hours (used by HuBERT Large and the core of WavLM's 94K).</li>
+</ol>
+
+<p>The evidence is empirical and specific: Tak et al. (2022) obtained 0.82% EER on 2021 LA and 2.85% on 2021 DF with XLS-R 300M and an
+AASIST backend (README numbers of the released model), against 9.50% and 22.38% for RawNet2; the XLSR-MamBo paper cites a study by
+Kashyap et al. (2025) finding XLS-R competitive with or better than Whisper and WavLM as a front end for audio deepfake detection. Comparisons
+across front ends are sensitive to fine-tuning recipe and backend, so treat "XLS-R is best" as a strong default, not a law. On ASVspoof
+5 many top systems used several SSL front ends and fused them (Chapter 22).</p>
+
+<h2>14.4 · Using a bigger encoder well</h2>
+
+<ul>
+<li><b>Depth changes which layers matter.</b> In a 48-layer model the layers most useful for detection are not at the same index as in a 24-layer
+one; backends that weight all layers (Chapters 16, 18) adapt automatically, last-layer backends do not.</li>
+<li><b>Width changes the projection.</b> Linear(1280, 144) or Linear(1920, 144) replaces Linear(1024, 144); everything after it is unchanged.</li>
+<li><b>Freezing is more attractive.</b> At 1B and above, full fine-tuning is expensive; partial fine-tuning (top layers only), adapters, LoRA, or a
+frozen encoder with a strong multi-layer backend (MHFA) become competitive options.</li>
+</ul>
+
+<div class="quiz" data-title="Checkpoint 2 · data and use">
+  <div class="qitem" data-answer="2">
+    <div class="qq">Which XLS-R corpus contributes most of its 436K hours?</div>
+    <div class="opts"><div class="opt">MLS</div><div class="opt">CommonVoice</div><div class="opt">VoxPopuli, 372K hours (85%) of European Parliament speech in 23 languages</div><div class="opt">BABEL</div></div>
+    <div class="expl"><b>Answer.</b> VoxPopuli dominates, which means "128 languages" is heavily skewed towards European parliamentary speech; upsampling of small corpora partly corrects this during training.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">A detector built on XLS-R 300M with a last-layer backend is ported to XLS-R 1B by changing only the projection to Linear(1280, 144). What might go wrong even if training converges?</div>
+    <div class="opts"><div class="opt">Shape mismatch in the backend</div><div class="opt">The last layer of the 48-layer model is specialised to the pre-training objective at a different depth; the most useful features may sit in other layers, so a last-layer backend may underuse the larger model</div><div class="opt">The conv encoder outputs fewer frames</div><div class="opt">Nothing</div></div>
+    <div class="expl"><b>Answer.</b> Shapes are fine after the projection, and the conv encoder is identical. Layer selection or weighting is the issue (Chapter 16).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">What did XLS-R pre-training never see, by design?</div>
+    <div class="opts"><div class="opt">Labelled synthetic speech: there is no real/fake signal in pre-training</div><div class="opt">Telephone speech</div><div class="opt">Non-European languages</div><div class="opt">Compressed audio</div></div>
+    <div class="expl"><b>Answer.</b> BABEL is telephone speech, VoxLingua107 is compressed YouTube audio, and 128 languages include many non-European ones. The detection skill comes entirely from fine-tuning on top of a model of natural speech.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>XLS-R = wav2vec 2.0 on 436K h, 128 languages, 5 corpora (85% VoxPopuli). Sizes 0.3B/1B/2B: (24, 1024), (48, 1280), (48, 1920).</li>
+<li>MMS = same architecture, ~491K h, 1,406 languages; MMS-300M ≡ XLS-R 300M in shape.</li>
+<li>Fine-tuning static memory ≈ 16 B/param: 5.0 / 15.4 / 34.5 GB. Forward on 4 s: ≈ 125 / 389 / 869 GFLOPs.</li>
+<li>XLS-R 300M, fine-tuned, last layer: the default front end of Chapters 17–21. Bigger models shift which layers matter.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">14.1</span><span class="ti">Check the parameter counts against the checkpoint</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Load <code>facebook/wav2vec2-xls-r-300m</code> with <code>Wav2Vec2Model</code> and sum parameter sizes by module (feature_extractor, feature_projection,
+encoder.pos_conv_embed, encoder.layers, encoder.layer_norm, masked_spec_embed). Compare each with <code>w2v_model_params</code>.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Totals agree at 315,438,720. The positional conv appears as weight_g (1, 1, 128) and weight_v (1024, 64, 128) under weight normalisation, plus a bias: 8,389,760.
+<code>Wav2Vec2ForPreTraining</code> adds the quantizer and projections on top.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">14.2</span><span class="ti">Throughput budget</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>A GPU sustains 100 TFLOP/s in bf16 at 40% utilisation. How long does inference on all 611,829 2021 DF trials take with XLS-R 300M at 4 s each, and with
+2B? Then the same for one fine-tuning epoch on 2019 LA train (25,380 crops).</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Effective 40 TFLOP/s. Inference: 611,829 × 125 GFLOPs = 7.6 × 10<sup>16</sup> FLOPs → 1,900 s (32 min) for 300M; × 6.9 for 2B ≈ 3.7 h (plus the conv encoder, ~14% more).
+Training: 25,380 × 3 × 125 GFLOPs = 9.5 × 10<sup>15</sup> → 240 s per epoch for 300M in pure compute; real epochs are slower, bound by data loading and memory.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">14.3</span><span class="ti">Predict, then measure: front-end swap</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Train the same small backend (mean-pool + linear, encoder frozen) on 2019 LA with XLS-R 300M, MMS-300M and wav2vec 2.0 Large (LV-60, English only). Predict the
+ranking on 2021 DF and In-the-Wild, then measure.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Frozen-encoder results are far worse than fine-tuned ones for all three, and rankings can change once fine-tuned. Multilingual models often do better out of domain,
+but the size of the gap depends on the backend. Report all three numbers with the same seeds and checkpoint selection rule.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">14.4</span><span class="ti">What a projection sees</span><span class="lvl">essential</span></div>
+<div class="eb"><p>For XLS-R 2B with a Linear(1920, 144) projection: parameter count, and what fraction of the backend that is if the backend is the 4-block TCM Conformer (Chapter 19).</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>1920 × 144 + 144 = 276,624. The TCM backend's blocks total 4 × 558,648 = 2,234,592 plus a few hundred for the token and classifier, so the projection is about 11% of the
+backend: still small next to the 2B encoder.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>A. Babu et al., "XLS-R: self-supervised cross-lingual speech representation learning at scale", Interspeech 2022, <a href="https://arxiv.org/abs/2111.09296">arXiv:2111.09296</a>.</li>
+<li>V. Pratap et al., "Scaling speech technology to 1,000+ languages" (MMS), <a href="https://arxiv.org/abs/2305.13516">arXiv:2305.13516</a>.</li>
+<li>A. Conneau et al., "Unsupervised cross-lingual representation learning for speech recognition" (XLSR-53), Interspeech 2021.</li>
+<li>H. Tak et al., "Automatic speaker verification spoofing and deepfake detection using wav2vec 2.0 and data augmentation", Odyssey 2022, <a href="https://arxiv.org/abs/2202.12233">arXiv:2202.12233</a>; code and released-model results at <a href="https://github.com/TakHemlata/SSL_Anti-spoofing">github.com/TakHemlata/SSL_Anti-spoofing</a>.</li>
+<li>Hugging Face configs: <a href="https://huggingface.co/facebook/wav2vec2-xls-r-300m">xls-r-300m</a>, <a href="https://huggingface.co/facebook/wav2vec2-xls-r-1b">xls-r-1b</a>, <a href="https://huggingface.co/facebook/wav2vec2-xls-r-2b">xls-r-2b</a>, <a href="https://huggingface.co/facebook/mms-300m">mms-300m</a>, <a href="https://huggingface.co/facebook/mms-1b">mms-1b</a>.</li>
+<li>Reference code: <code>vdd/models.py</code> (w2v_model_params) · tests: <code>tests/test_vdd.py</code> (test_ch14_param_counts).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("14");</script>
+</body>
+</html>
