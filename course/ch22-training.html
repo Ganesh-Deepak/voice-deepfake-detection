@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 22 — Training, Augmentation and Generalization</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>22 · Training, Augmentation and Generalization</h1>
+<p class="lead">Every system in Part IV is trained on the same 25,380 clean utterances and tested on codecs, compression, new speakers and
+generators it has never heard. What closes that gap is mostly not architecture. It is augmentation that simulates the channels the model will
+meet, data handling that removes shortcuts, checkpoint selection that does not overfit the development set, calibration that turns scores into
+decisions, and fusion of systems whose errors differ. This chapter derives RawBoost exactly as the released code implements it, then treats each of
+the other levers with numbers.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; FIR filters, convolutive channels<br><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; EER, DCF, calibration, the silence shortcut<br><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; the recipes being compared<div class="sep"></div><span class="k">Leads to</span><a href="ch23-capstone.html">Ch&nbsp;23</a> &mdash; the full pipeline<div class="sep"></div><span class="k">Why this chapter</span>The gap between 0.8% on 2021 LA and 5–8% on In-the-Wild is a generalisation gap. These are the tools for it.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">RawBoost corrupts training waveforms in three ways: <b>convolutive</b> (the sum over j = 1…5 of x<sup>j</sup> each through its own cascade of
+random FIR band-passes, a crude model of non-linear channels and codecs), <b>impulsive signal-dependent</b> (a random up-to-10% of samples get spikes
+proportional to the sample), and <b>stationary signal-independent</b> (coloured noise at an SNR drawn from 10–40 dB). The SSL recipes use convolutive +
+impulsive for the 2021 LA model and stationary noise for the DF model, chosen to resemble each test set's channels. Codec and compression augmentation,
+padding by repetition, random crops inside speech and trimming checks keep the model from learning the recording pipeline instead of the speech.
+Checkpoint averaging, multiple seeds and evaluation on unseen generators measure what the model will actually do. Calibration maps scores to
+log-likelihood ratios with a two-parameter logistic regression, and fusion combines systems with one weight each: two independent systems with
+d′ = 3 and 2.5 (EER 6.6% and 10.5%) fuse to d′ = 3.9 (EER 2.5%). Adversarial attacks, partial spoofs and new generator families remain open problems
+that no recipe fully solves.</p>
+</div>
+
+<h2>22.1 · RawBoost, from the released code</h2>
+
+<p>RawBoost (Tak et al. 2022) operates on raw waveforms, before the SSL front end, so the encoder sees the corruption. The three algorithms
+(<code>RawBoost.py</code> in SSL_Anti-spoofing; reimplemented in <code>vdd/augment.py</code>):</p>
+
+<h3>1 · Linear and non-linear convolutive noise (LnL)</h3>
+<div class="mathblock">
+y = <span class="op">Σ</span><sub>j=1</sub><sup>N<sub>f</sub></sup> h<sub>j</sub> ∗ x<sup>j</sup>,&nbsp;&nbsp; N<sub>f</sub> = 5,&nbsp;&nbsp; each h<sub>j</sub> = a cascade of 5 random FIR band-passes (centre U(20, 8000) Hz, bandwidth U(100, 1000) Hz, 10–100 taps, Hamming), peak-gain normalised
+<span class="lbl">then y ← y − mean(y), and divided by max|y| if it exceeds 1. Gains for orders j ≥ 2 are reduced (by 5 to 20 dB in the code's defaults)</span>
+</div>
+<p>The x<sup>2</sup>, x<sup>3</sup>, … terms model a non-linear device (a cheap loudspeaker, a saturated amplifier, a codec's non-linear stage): they create
+harmonics and intermodulation products, which no LTI filter can (Chapter 2). Each order passes through its own random band-pass bank, so the channel
+is different every time a clip is seen.</p>
+
+<h3>2 · Impulsive signal-dependent additive noise (ISD)</h3>
+<div class="mathblock">
+choose n = ⌊N·β/100⌋ positions p, β ~ U(0, P), P = 10;&nbsp;&nbsp; y[p] = x[p] + g<sub>sd</sub> · x[p] · u<sub>1</sub>u<sub>2</sub>,&nbsp; u<sub>i</sub> ~ U(−1, 1),&nbsp; g<sub>sd</sub> = 2
+<span class="lbl">spikes proportional to the signal, at random samples: like clipping, packet loss artifacts or quantisation errors</span>
+</div>
+
+<h3>3 · Stationary signal-independent additive noise (SSI)</h3>
+<div class="mathblock">
+n = band-pass filtered white noise (same random filter bank),&nbsp;&nbsp; y = x + n · ‖x‖ / (‖n‖ · 10<sup>SNR/20</sup>),&nbsp;&nbsp; SNR ~ U(10, 40) dB
+<span class="lbl">the scaling makes the realised SNR exactly the drawn value (asserted in test_ch22_rawboost)</span>
+</div>
+
+<div class="tw">
+<table>
+<thead><tr><th>recipe</th><th>LA model</th><th>DF model</th></tr></thead>
+<tbody>
+<tr><td>SSL-AASIST (code defaults)</td><td>algo 5: LnL then ISD in series</td><td>algo 3: SSI</td></tr>
+<tr><td>XLSR-Conformer, TCM, XLSR-Mamba, Fake-Mamba, XLSR-MamBo</td><td>LnL + ISD</td><td>SSI</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Why separate models: 2021 LA's test trials passed through telephony channels (convolutive, band-limiting, non-linear), while 2021 DF's passed
+through compression codecs whose dominant effect on a detector resembles additive coloured distortion. Training one model per test condition is a
+form of using knowledge about the test set; it is standard in this literature, and it is why "LA" and "DF" numbers in the tables of Chapters 17–21
+come from <b>different</b> checkpoints of each system.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · RawBoost">
+  <div class="qitem" data-answer="1">
+    <div class="qq">What does the x<sup>2</sup> term in LnL add that a linear filter cannot?</div>
+    <div class="opts"><div class="opt">Louder speech</div><div class="opt">New frequencies: squaring a sum of sinusoids creates components at sums and differences of their frequencies (harmonics, intermodulation)</div><div class="opt">A delay</div><div class="opt">Silence</div></div>
+    <div class="expl"><b>Answer.</b> cos²θ = (1 + cos 2θ)/2: squaring doubles frequencies; products of two tones create sum and difference tones. LTI systems only rescale and rephase existing frequencies (Chapter 2).</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">SSI draws SNR = 20 dB. By how much is the noise's power scaled relative to the clip's?</div>
+    <div class="opts"><div class="opt">Equal power</div><div class="opt">1/20</div><div class="opt">1/10</div><div class="opt">1/100: the noise is scaled so ‖n‖ = ‖x‖/10, i.e. 20 dB below in power</div></div>
+    <div class="expl"><b>Answer.</b> 10<sup>20/20</sup> = 10 in amplitude, 100 in power.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why do published systems train separate LA and DF models?</div>
+    <div class="opts"><div class="opt">The two test sets have different channel types, and each model's RawBoost setting is chosen to resemble one of them</div><div class="opt">LA and DF have different labels</div><div class="opt">The DF set uses 8 kHz audio</div><div class="opt">Because of memory limits</div></div>
+    <div class="expl"><b>Answer.</b> It is a deliberate match between augmentation and test channel. A single model deployed in the wild cannot do this, which is one reason In-the-Wild numbers are higher.</div>
+  </div>
+</div>
+
+<h2>22.2 · Beyond RawBoost: channels, codecs and data</h2>
+
+<ul>
+<li><b>Codec augmentation.</b> Encode and decode training audio with the codecs expected at test time (MP3, AAC/M4A, Opus, AMR, Speex, EnCodec): ASVspoof 5's
+evaluation includes conditions C00–C11 built from such codecs. Libraries such as torchaudio's codec effects or ffmpeg make this cheap. Real codecs are better than
+synthetic approximations when you know them.</li>
+<li><b>Room and noise.</b> Convolve with measured room impulse responses (Chapter 2) and add recorded noise (MUSAN, DNS); WavLM's pre-training used the same idea
+(Chapter 15).</li>
+<li><b>More and newer attacks.</b> Training on ASVspoof 5 (crowdsourced, 32 attacks including modern TTS, VC and adversarial ones), multilingual sets such as MLAAD,
+or self-generated fakes from current vocoders widens what "spoof" means to the model. Vocoder-only resynthesis of bona fide speech is a cheap way to create
+spoofs that differ from bona fide only in the vocoder trace (Chapter 8).</li>
+<li><b>Remove shortcuts.</b> Pad by repetition, crop randomly inside speech, dither silence, trim leading/trailing silence for a control run, and normalise level
+consistently; then check that scores do not correlate with silence duration, level or clip length (Chapter 9).</li>
+</ul>
+
+<h2>22.3 · Model selection that predicts deployment</h2>
+
+<ul>
+<li><b>Seeds</b>: the AASIST paper reports EERs from 1.19% to 2.06% across seeds for one baseline. Report mean and spread over at least three seeds.</li>
+<li><b>Checkpoint averaging</b>: TCM, XLSR-Mamba and Fake-Mamba average the weights of the top-5 checkpoints; XLSR-MamBo reports best and average of the top-5. Weight
+averaging is cheap insurance against picking a lucky checkpoint.</li>
+<li><b>Development set mismatch</b>: 2019 LA dev contains only the 6 training attacks (A01–A06). Selecting on it rewards fitting known attacks. A held-out set with
+different generators (or a slice of ASVspoof 5, or self-generated fakes) is a better selector for generalisation.</li>
+<li><b>Fixed versus variable length</b> evaluation (Chapter 16): decide which one the deployment uses and select on that.</li>
+</ul>
+
+<h2>22.4 · Calibration and fusion</h2>
+
+<p>A detector's raw score is a ranking, not a probability (Chapter 9). <b>Calibration</b> fits s′ = a·s + b on development data so that s′ is a
+log-likelihood ratio, by minimising the class-balanced logistic loss (equivalently, Cllr):</p>
+
+<div class="mathblock">
+min<sub>a,b</sub>&nbsp; <span class="frac"><span class="n">π</span><span class="d">n<sub>bona</sub></span></span> <span class="op">Σ</span><sub>bona</sub> log(1 + e<sup>−(as+b+logit π)</sup>) + <span class="frac"><span class="n">1 − π</span><span class="d">n<sub>spoof</sub></span></span> <span class="op">Σ</span><sub>spoof</sub> log(1 + e<sup>as+b+logit π</sup>)
+<span class="lbl">vdd/augment.py: logistic_calibrate (Newton's method). On d′ = 3 Gaussian scores it recovers a = 2.98, b = −4.49; the true LLR map is 3s − 4.5</span>
+</div>
+
+<p><b>Fusion</b> is the same regression with one weight per system: s<sub>fused</sub> = Σ<sub>k</sub> w<sub>k</sub>s<sub>k</sub> + b. It helps exactly when systems make different
+errors. In the Gaussian model, two systems with independent noise and separations d′<sub>1</sub>, d′<sub>2</sub> fuse optimally to d′ = √(d′<sub>1</sub>² + d′<sub>2</sub>²).</p>
+
+<div class="example">
+<span class="t">Worked example: fusing two imperfect systems</span>
+<div class="step"><div class="i">1</div><div>System 1: d′ = 3, EER 6.56% (simulated). System 2: d′ = 2.5, EER 10.53%. Independent errors.</div></div>
+<div class="step"><div class="i">2</div><div>Logistic fusion learns weights (2.91, 2.50) and bias −7.51: each system weighted by its own d′, as theory predicts for unit-variance scores.</div></div>
+<div class="step"><div class="i">3</div><div>Fused EER: <b>2.47%</b>, against Φ(−√(9 + 6.25)/2) = 2.54% in theory. Two mediocre independent systems beat the better one by a factor of 2.7. If their errors were perfectly correlated, fusion would gain nothing. This is why challenge-winning systems fuse front ends (XLS-R, WavLM, hand-crafted features) and back ends (<code>test_ch22_rawboost</code>).</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · selection, calibration, fusion">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A team selects the checkpoint with the lowest EER on 2019 LA dev. Why might it generalise worse than a checkpoint with slightly higher dev EER?</div>
+    <div class="opts"><div class="opt">Dev EER is computed wrongly</div><div class="opt">Lower EER always generalises better</div><div class="opt">Dev contains only the six training attacks; the lowest dev EER can reflect the best fit to those attacks, not robustness to new ones</div><div class="opt">Because of calibration</div></div>
+    <div class="expl"><b>Answer.</b> Selection on in-distribution data favours in-distribution fit. Unseen-attack held-out sets select for what matters.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Two systems each with EER 5% are fused, but their scores are 95% correlated. What should you expect?</div>
+    <div class="opts"><div class="opt">Little gain: fusion helps only where errors differ</div><div class="opt">EER of 2.5%</div><div class="opt">EER of 0%</div><div class="opt">Worse than either</div></div>
+    <div class="expl"><b>Answer.</b> Highly correlated systems make the same mistakes; optimal fusion approaches either system's performance. (It should not be worse, if fitted properly.)</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Calibration fitted on 2019 LA dev is applied to In-the-Wild scores. What can go wrong?</div>
+    <div class="opts"><div class="opt">EER changes</div><div class="opt">Scores become non-monotonic</div><div class="opt">Nothing</div><div class="opt">The score distributions shift under domain change, so the LLR map is wrong: actDCF and Cllr worsen even though EER (ranking) is unchanged</div></div>
+    <div class="expl"><b>Answer.</b> Calibration is domain-specific; recalibrate on data from the deployment domain when you can. A monotone map never changes EER.</div>
+  </div>
+</div>
+
+<h2>22.5 · Open problems</h2>
+
+<ul>
+<li><b>Adversarial attacks.</b> ASVspoof 5 includes Malafide (a learned filter optimised to fool countermeasures) and Malacopula (aimed at speaker verification) layered on
+generated speech. Detectors trained without such examples can be pushed below chance by small perturbations; adversarial training and ensembles help partially.</li>
+<li><b>Partial spoofs.</b> Replaced words in genuine recordings need frame-level scores and localisation; models that pool early (AASIST's max over time) are less
+suited than those that keep a time axis to the end (Chapters 8, 18).</li>
+<li><b>New generator families.</b> Diffusion and flow-matching TTS (DFADD) and codec language models produce traces unlike 2019's vocoders; the XLSR-MamBo study shows large
+checkpoint-to-checkpoint variance on exactly these.</li>
+<li><b>Channel versus fake.</b> The same codec can be applied to real and fake audio; a model must learn "fake despite codec", not "codec means fake".</li>
+<li><b>Explainability.</b> Attention maps, layer weights and sub-band ablations show where a model looks; using them to find shortcuts is more valuable than using them to
+decorate results.</li>
+</ul>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>RawBoost: LnL (Σ<sub>j</sub> h<sub>j</sub> ∗ x<sup>j</sup>, random band-pass banks), ISD (signal-proportional spikes on up to 10% of samples), SSI (coloured noise at 10–40 dB). LA models: LnL + ISD; DF models: SSI.</li>
+<li>Add real codecs, rooms and newer attacks; remove silence, level and padding shortcuts; check correlations.</li>
+<li>Select with seeds, checkpoint averaging and unseen-attack held-out data.</li>
+<li>Calibrate with 2-parameter logistic regression; fuse diverse systems: independent d′ add in quadrature.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">22.1</span><span class="ti">Visualise RawBoost</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Apply each RawBoost algorithm from <code>vdd/augment.py</code> to one bona fide utterance with five different seeds, and plot log spectrograms (Chapter 4). Describe what each
+does to the 4–8 kHz band and to silence.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>LnL reshapes the spectrum strongly and differently each time (narrow random bands survive, harmonics appear); ISD adds broadband clicks only where speech is loud (it is
+signal-proportional, so silence stays clean); SSI fills silence and the high band with coloured noise. Each removes a different shortcut: SSI in particular destroys the
+"digital silence" cue.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">22.2</span><span class="ti">Fusion by hand</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Three independent Gaussian-score systems have d′ = 2, 2 and 3. What fused EER does optimal linear fusion achieve? What if the two d′ = 2 systems are identical copies?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Independent: d′ = √(4 + 4 + 9) = 4.12, EER Φ(−2.06) = 1.96%. With identical copies the second adds nothing: d′ = √(4 + 9) = 3.61, EER Φ(−1.80) = 3.57%.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">22.3</span><span class="ti">Predict, then measure: silence control</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Train the same detector twice on 2019 LA: once as usual, once with leading and trailing silence trimmed (energy VAD) from all training and evaluation data. Predict the change
+in 2019 LA eval EER and in In-the-Wild EER.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>On 2019 LA eval the trimmed model usually does worse (the shortcut helped there: Müller et al. saw RawNet2 go from 3.6% to 15.5%); with SSL front ends the gap is typically
+smaller. On In-the-Wild, where silence statistics differ anyway, the trimmed model can do as well or better. That pattern is evidence of a shortcut.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">22.4</span><span class="ti">Codec matrix</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>You want every training clip seen under 6 codecs at 3 bit rates each, plus clean, over 20 epochs of 25,380 clips. How many codec encode/decode operations is that if
+codecs are applied on the fly with probability 0.5 per clip and epoch? Is it cheaper to precompute?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>On the fly: 20 × 25,380 × 0.5 = 253,800 codec operations, each a fraction of a second on CPU, parallel across loader workers: feasible. Precomputing all 18 variants of every
+clip is 456,840 files, about 18× the dataset's storage. On the fly wins unless the codec is slow (some neural codecs), in which case precompute a random subset.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>H. Tak, M. Kamble, J. Patino, M. Todisco and N. Evans, "RawBoost: a raw data boosting and augmentation method applied to automatic speaker verification anti-spoofing", ICASSP 2022, <a href="https://arxiv.org/abs/2111.04433">arXiv:2111.04433</a>; code in <a href="https://github.com/TakHemlata/SSL_Anti-spoofing">SSL_Anti-spoofing</a> (RawBoost.py, data_utils_SSL.py).</li>
+<li>N. Brümmer and J. du Preez, "Application-independent evaluation of speaker detection", 2006 (calibration with logistic regression) · the BOSARIS toolkit.</li>
+<li>X. Wang et al., "ASVspoof 5", <a href="https://arxiv.org/abs/2408.08739">arXiv:2408.08739</a> (codec conditions, Malafide, Malacopula).</li>
+<li>M. Panariello et al., "Malafide: a novel adversarial convolutive noise attack against deepfake and spoofing detection systems", Interspeech 2023.</li>
+<li>N. M. Müller et al., "Speech is silver, silence is golden", ASVspoof 2021 workshop, <a href="https://arxiv.org/abs/2106.12914">arXiv:2106.12914</a>.</li>
+<li>J. Du et al., "DFADD: the diffusion and flow-matching based audio deepfake dataset", 2024.</li>
+<li>Reference code: <code>vdd/augment.py</code> (lnl_convolutive, isd_additive, ssi_additive, logistic_calibrate) · tests: <code>tests/test_vdd.py</code> (test_ch22_rawboost).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("22");</script>
+</body>
+</html>

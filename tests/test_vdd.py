@@ -373,6 +373,42 @@ def test_ch21_mambo():
     assert close(1.96 * sigma, 0.0035, 1e-4)
 
 
+def test_ch22_rawboost():
+    from vdd.augment import ssi_additive, isd_additive, lnl_convolutive, logistic_calibrate
+    from scipy.stats import norm
+    r = np.random.default_rng(0)
+    x = 0.5 * sample_sine(300, 16000, 16000) + 0.05 * r.standard_normal(16000)
+    y, snr = ssi_additive(x, r)
+    assert close(10 * np.log10(np.sum(x ** 2) / np.sum((y - x) ** 2)), snr, 1e-9)
+    y, n = isd_additive(x, r)
+    assert 0 <= n <= 1600 and y.shape == x.shape
+    assert lnl_convolutive(x, r).shape == x.shape
+    bb, ss = gaussian_scores(20000, 20000, 3.0, 0); lab = np.r_[np.ones(20000), np.zeros(20000)]
+    a, b = logistic_calibrate(np.r_[bb, ss], lab)
+    assert close(a[0], 2.98, 0.02) and close(b, -4.49, 0.02)
+    r2 = np.random.default_rng(5); s2b, s2s = r2.normal(2.5, 1, 20000), r2.normal(0, 1, 20000)
+    assert close(eer(s2b, s2s)[0], 0.1053, 1e-3)
+    X = np.vstack([np.r_[bb, ss], np.r_[s2b, s2s]]).T
+    w, c = logistic_calibrate(X, lab); f = X @ w + c
+    assert close(eer(f[:20000], f[20000:])[0], 0.0247, 1e-3) and close(norm.cdf(-np.sqrt(15.25) / 2), 0.0254, 1e-3)
+    assert np.allclose(w, [2.91, 2.50], atol=0.02) and close(c, -7.51, 0.02)
+
+
+def test_ch23_capstone():
+    conv = 512 * 10 * 12919 + 512 * 512 * 3 * (6459 + 3229 + 1614 + 806) + 512 * 512 * 2 * (403 + 201)
+    proj = 201 * 512 * 1024
+    trans = 201 * 24 * 12 * 1024 * 1024 + 24 * 2 * 201 * 201 * 1024
+    pos = 201 * 1024 * 64 * 128
+    assert close(2 * (conv + proj + trans + pos) / 1e9, 148.76, 0.01)
+    assert close(2 * conv / 1e9, 19.81, 0.01) and close(2 * trans / 1e9, 125.37, 0.01) and close(2 * pos / 1e9, 3.37, 0.01)
+    per_frame = 2 * (144 * 576 * 2) + (144 * 432 + 144 * 144) + (144 * 576 + 288 * 31 + 288 * 144)
+    mac = 4 * (per_frame * 202 + 2 * 202 * 202 * 144) + 201 * 1024 * 144 + 144 * 2
+    assert close(2 * mac / 1e9, 1.04, 0.01)
+    L_, T_, F_, D_, H_ = 25, 201, 1024, 128, 64
+    assert close(2 * (2 * L_ * T_ * F_ + 2 * T_ * F_ * D_ + 2 * T_ * D_ * H_ + H_ * D_ * 256) / 1e9, 0.137, 1e-3)
+    assert xlsr_conformer_backend_params(tcm=True) == 2382628
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     bad = 0

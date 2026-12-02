@@ -16,7 +16,7 @@
   /* ---------- small helpers (SVG that scales to its container) ---------- */
   function svgBox(el, W, H, label) {
     const sv = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": label || "" });
-    sv.style.width = "100%"; sv.style.height = "auto"; sv.style.display = "block"; sv.style.maxWidth = W + "px";
+    sv.style.width = "100%"; sv.style.height = "auto"; sv.style.display = "block"; sv.style.maxWidth = W + "px"; sv.style.margin = "0 auto";
     el.appendChild(sv);
     return sv;
   }
@@ -50,6 +50,9 @@
     return s;
   }
   const TIME = () => C.axis.time, FREQ = () => C.axis.headdim;
+  /* Draw at the container's real width (clamped), so text keeps its size on
+     phones instead of being scaled down with a fixed-width viewBox. */
+  const widthOf = host => Math.max(330, Math.min(860, Math.round(host.clientWidth || 640)));
   const fmt = (v, d = 1) => Number(v).toFixed(d);
 
   /* ======================================================
@@ -66,7 +69,7 @@
     const out = readout(el);
     function draw() {
       host.innerHTML = "";
-      const W = 640, H = 200, x0 = 36, x1 = W - 10, yc = 100, A = 70, dur = 1.0;
+      const W = widthOf(host), H = 200, x0 = 36, x1 = W - 10, yc = 100, A = 70, dur = 1.0;
       const sv = svgBox(host, W, H, "sampled cosine");
       axes(sv, x0, 20, x1, 180);
       line(sv, [[x0, yc], [x1, yc]], C.grid, 1, "3 3");
@@ -108,7 +111,7 @@
       const K = N / 2 + 1, mag = [];
       for (let k = 0; k < K; k++) { let re = 0, im = 0; for (let n = 0; n < N; n++) { re += x[n] * Math.cos(2 * Math.PI * k * n / N); im -= x[n] * Math.sin(2 * Math.PI * k * n / N); } mag.push(Math.hypot(re, im)); }
       const peak = Math.max(...mag), dbv = mag.map(m => 20 * Math.log10(Math.max(m / peak, 1e-6)));
-      const W = 640, H = 300, x0 = 44, x1 = W - 10;
+      const W = widthOf(host), H = 300, x0 = 44, x1 = W - 10;
       const sv = svgBox(host, W, H, "DFT magnitude");
       // time panel
       const yt = 60, At = 40, Xt = n => x0 + (x1 - x0) * n / (N - 1);
@@ -150,7 +153,7 @@
       const fs = 16000, N = Math.round(fs * ms / 1000);
       const T = center ? 1 + Math.floor(N / hop) : Math.max(0, 1 + Math.floor((N - win) / hop));
       const K = nfft / 2 + 1;
-      const W = 640, x0 = 20, x1 = W - 20;
+      const W = widthOf(host), x0 = 20, x1 = W - 20;
       const pad = center ? nfft / 2 : 0, span = N + 2 * pad;
       const X = s => x0 + (x1 - x0) * (s + pad) / span;
       const show = Math.min(T, 24), H = 70 + show * 9;
@@ -190,7 +193,7 @@
       const fs = 16000, K = nfft / 2 + 1;
       const edges = [];
       for (let i = 0; i < M + 2; i++) edges.push(scale === "mel" ? imel(mel(fs / 2) * i / (M + 1)) : (fs / 2) * i / (M + 1));
-      const W = 640, H = 190, x0 = 30, x1 = W - 10, y0 = 30, y1 = 160;
+      const W = widthOf(host), H = 190, x0 = 30, x1 = W - 10, y0 = 30, y1 = 160;
       const sv = svgBox(host, W, H, "filterbank");
       axes(sv, x0, y0, x1, y1);
       const X = f => x0 + (x1 - x0) * f / (fs / 2);
@@ -228,14 +231,14 @@
       host.innerHTML = "";
       const L = [n];
       KS.forEach((k, i) => L.push(Math.floor((L[i] - k) / SS[i]) + 1));
-      const W = 640, H = 8 * 30 + 16, x0 = 150, x1 = W - 80;
+      const W = widthOf(host), narrow = W < 500, H = 8 * 30 + 16, x0 = narrow ? 100 : 150, x1 = W - (narrow ? 118 : 80), fs = narrow ? 10 : 11;
       const sv = svgBox(host, W, H, "conv encoder lengths");
       const lg = v => Math.log10(Math.max(v, 1));
       L.forEach((v, i) => {
         const y = 10 + i * 30, w = (x1 - x0) * lg(v) / lg(n);
-        txt(sv, 8, y + 14, i === 0 ? "waveform" : `conv${i - 1} k${KS[i - 1]} s${SS[i - 1]}`, C.dim, "start", 11);
+        txt(sv, 4, y + 14, i === 0 ? "waveform" : `conv${i - 1} k${KS[i - 1]} s${SS[i - 1]}`, C.dim, "start", fs);
         rect(sv, x0, y + 2, w, 16, TIME(), .7);
-        txt(sv, x0 + w + 6, y + 15, (i === 0 ? "(B, " : "(B, 512, ") + v + ")", C.fg, "start", 11);
+        txt(sv, x0 + w + 5, y + 15, (i === 0 ? "(B, " : "(B, 512, ") + v + ")", C.fg, "start", fs);
       });
       out.innerHTML = `Bar length is log-scaled. Total stride 5·2⁶ = <b>320 samples = 20 ms</b>; receptive field <b>400 samples = 25 ms</b>. ` +
         `${n} samples → <b>T = ${L[7]}</b> frames; then the feature projection maps (B, ${L[7]}, 512) → (B, ${L[7]}, 1024) for a 24-layer Large model.`;
@@ -258,7 +261,7 @@
     function draw() {
       host.innerHTML = "";
       const A = -a10 / 10, dt = Math.pow(2, dlog / 4), Ab = Math.exp(dt * A), Bb = (Ab - 1) / A;
-      const W = 640, H = 200, x0 = 40, x1 = W - 10, y0 = 20, y1 = 170, Lmax = 100;
+      const W = widthOf(host), H = 200, x0 = 40, x1 = W - 10, y0 = 20, y1 = 170, Lmax = 100;
       const sv = svgBox(host, W, H, "state memory kernel");
       axes(sv, x0, y0, x1, y1);
       const pts = [];
@@ -292,7 +295,7 @@
     function draw() {
       host.innerHTML = "";
       const d = d10 / 10, tau = t10 / 10;
-      const W = 640, H = 210, x0 = 20, x1 = W - 10, y0 = 20, y1 = 170, lo = -4, hi = 10;
+      const W = widthOf(host), H = 210, x0 = 20, x1 = W - 10, y0 = 20, y1 = 170, lo = -4, hi = 10;
       const X = s => x0 + (x1 - x0) * (s - lo) / (hi - lo), pdf = (s, m) => Math.exp(-0.5 * (s - m) * (s - m)) / Math.sqrt(2 * Math.PI);
       const Y = p => y1 - (y1 - y0) * p / 0.42;
       const sv = svgBox(host, W, H, "score distributions");
