@@ -260,6 +260,21 @@ def test_ch14_param_counts():
     assert close(w2v_model_params(1920, 48, 7680, True, "layer")["total"] / 1e6, 2159.26)
 
 
+def test_ch15_hubert():
+    assert close(1 - 0.92 ** 10, 0.566, 1e-3)
+    x = sample_sine(440, 16000, 64600)
+    c = mfcc(x, hop=320, win_length=400)                                   # 20 ms hop, as HuBERT's labels
+    assert np.vstack([c, deltas(c), deltas(deltas(c))]).shape == (39, 202)
+    assert 1601 * 16 * 24 == 614784 and 320 * 16 == 5120
+    assert close(10 ** (1 / 80) - 1, 0.0292, 1e-3)
+
+
+def test_ch16_finetuning_arith():
+    assert close(1.1 ** 23, 8.95) and close(1.2 ** 23, 66.25)
+    assert 24 * 2 * (1024 * 8 + 8 * 1024) == 786432 and close(786432 / 315438720, 0.0025, 1e-4)
+    assert close(24 * 201 * 1024 * 4 / 1e6, 19.76) and close(16 * 25 * 201 * 1024 * 4 / 1e6, 329.3, 0.1)
+
+
 # ------------------------------------------------------------ Ch 17-19
 def test_ch17_aasist_trace():
     t = dict(aasist_trace())

@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 16 — Plugging an SSL Encoder into a Detector</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>16 · Plugging an SSL Encoder into a Detector</h1>
+<p class="lead">Between "load XLS-R" and "train a backend" sit a dozen decisions that published papers mention in one line and that
+change results by more than the backend does: which hidden states to use, how to combine them, whether and how fast to update the
+encoder, how to normalise the input, what to do with clips longer than the training crop, and how to fit it all in memory. This
+chapter makes each decision explicit with shapes and numbers, so that the four backends of Part IV can be read as what they are:
+different functions from <span class="shp">(<b data-axis="vocab">L</b>, <b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> to
+<span class="shp">(<b data-axis="batch">B</b>, 2)</span>.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch13-wav2vec2.html">Ch&nbsp;13</a> &mdash; the hidden-state stack<br><a href="ch14-xlsr-mms.html">Ch&nbsp;14</a> &mdash; sizes and costs<br><a href="ch10-nn.html">Ch&nbsp;10</a> &mdash; optimisers, learning rates<div class="sep"></div><span class="k">Leads to</span><a href="ch17-aasist.html">Ch&nbsp;17</a> to <a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; the backends<br><a href="ch23-capstone.html">Ch&nbsp;23</a> &mdash; the full pipeline<div class="sep"></div><span class="k">Why this chapter</span>Two systems with the same backend can differ by 2× in EER because of choices in this chapter. They are part of the model.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">An SSL encoder gives L + 1 hidden states; detectors either take the last one (SSL-AASIST, XLSR-Conformer, TCM,
+XLSR-Mamba, XLSR-MamBo) or combine all of them with learned weights (weighted sum, SLS, MHFA). A weighted sum is
+h<sub>t</sub> = Σ<sub>l</sub> softmax(w)<sub>l</sub>·LN(z<sub>l,t</sub>): 25 scalars that let training pick the depth, which matters because spoofing evidence
+tends to sit lower in the stack than the phonetic content the top layers specialise in. Most strong systems fine-tune the whole encoder
+with Adam at 10<sup>−6</sup> (or AdamW at 10<sup>−5</sup>); the alternatives are freezing it (cheap, much weaker with a simple backend), updating only the
+top layers, giving lower layers smaller learning rates (LR<sub>l</sub> = LR<sub>1</sub>·ξ<sup>l−1</sup>), adding an L2 pull towards the pre-trained weights, or adding
+low-rank adapters. Large-family encoders expect each clip normalised to zero mean and unit variance; Base-family ones do not; feeding the
+wrong one silently shifts the input distribution. Training uses fixed 64,600-sample crops (201 frames), while evaluation can use the whole
+utterance, and the two give different EERs (TCM: 1.03% fixed versus 1.18% variable-length on 2021 LA). Memory is dominated by encoder
+activations, about 340 MB per 4 s clip in fp32, which is what limits batch sizes to 14–32.</p>
+</div>
+
+<h2>16.1 · Which hidden states</h2>
+
+<pre><code>H = torch.stack(model(x, output_hidden_states=True).hidden_states)   # (L+1, B, T, D) = (25, B, 201, 1024)
+last = H[-1]                                                         # (B, 201, 1024) what most backends use</code></pre>
+
+<p>Each hidden state is the residual stream at a depth (Chapter 12). In a pre-LN stack the intermediate states are <b>not</b> layer-normalised
+and their norms differ from layer to layer; the Hugging Face <code>last_hidden_state</code> is the last state after the final LayerNorm. So
+"layer 24" can mean two different tensors depending on whether you read <code>hidden_states[-1]</code> or <code>last_hidden_state</code>, and
+fairseq's <code>features_only=True</code> output (which SSL-AASIST and TCM use) is the latter kind.</p>
+
+<h3>What different depths carry</h3>
+<p>Layer-wise probing studies of wav2vec 2.0 (Pasad et al. 2021) and the WavLM paper's SUPERB weights found the same broad pattern: lower
+layers are acoustic and speaker-rich, middle layers phonetic, and the top layers of a pre-trained (not fine-tuned) model are partly
+specialised to the pre-training objective. For spoofing detection, the authors of XLSR-SLS treat the 24 XLS-R layers as a feature pyramid and
+learn which to emphasise; MHFA (Chapter 18) learns separate weightings for its keys and values. The practical consequence: with a frozen
+encoder, the last layer is rarely the best single layer; with full fine-tuning the network can move information to the top, which is why
+last-layer systems still work very well when the encoder is trained.</p>
+
+<h2>16.2 · Combining layers</h2>
+
+<div class="mathblock">
+h<sub>t</sub> = <span class="op">Σ</span><sub>l=0</sub><sup>L</sup> α<sub>l</sub> · LN(z<sub>l,t</sub>),&nbsp;&nbsp; α = softmax(w),&nbsp; w ∈ ℝ<sup>L+1</sup>
+<span class="lbl">(L+1, B, T, D) → (B, T, D). 25 learnable scalars; initialised equal (α<sub>l</sub> = 1/25 = 0.04). The per-layer LayerNorm puts every layer on the same scale</span>
+</div>
+
+<pre><code>class LayerWeightedSum(nn.Module):
+    def __init__(self, n_layers=25, d=1024):
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(n_layers))           # (L+1,) logits -> equal weights at start
+        self.ln = nn.LayerNorm(d, elementwise_affine=False)    # same normalisation for every layer
+    def forward(self, H):                                      # H (L+1, B, T, D)
+        a = torch.softmax(self.w, 0)                           # (L+1,)
+        return torch.einsum("l,lbtd->btd", a, self.ln(H))      # (B, T, D)</code></pre>
+
+<p>Three variants appear in the literature. The <b>weighted sum</b> above (SUPERB style). <b>Selection</b> methods (SLS) that learn to emphasise
+a subset of layers more sharply. And <b>factorised</b> weighting (MHFA): two independent weight vectors produce different combinations for
+attention keys and for values, so "where to look" and "what to collect" can come from different depths. After combining, the backend
+almost always projects D → d (1024 → 128 or 144) with a linear layer.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · hidden states">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A layer-weighted sum over XLS-R 300M's hidden states has how many trainable parameters (with an affine-free LayerNorm)?</div>
+    <div class="opts"><div class="opt">1,024</div><div class="opt">25 × 1,024</div><div class="opt">25</div><div class="opt">24</div></div>
+    <div class="expl"><b>Answer: 25.</b> One logit per hidden state (input embedding + 24 layers). Adding an affine LayerNorm would add 2,048 shared parameters, or 2,048 per layer if each has its own.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why normalise each hidden state before the weighted sum in a pre-LN encoder?</div>
+    <div class="opts"><div class="opt">Intermediate residual-stream states have different scales per layer; without normalisation the weights would partly encode scale corrections instead of layer usefulness</div><div class="opt">To make the softmax converge</div><div class="opt">Because the last layer is not normalised</div><div class="opt">To remove the batch dimension</div></div>
+    <div class="expl"><b>Answer.</b> A layer with twice the norm dominates the sum at equal weights. It is the last state that IS normalised (by the final LayerNorm), the intermediate ones that are not.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">torch.stack of all hidden states for a batch of 16 crops of XLS-R 300M, in fp32, occupies:</div>
+    <div class="opts"><div class="opt">20.6 MB</div><div class="opt">13 MB</div><div class="opt">1.3 GB</div><div class="opt">about 330 MB (16 × 25 × 201 × 1024 × 4 bytes)</div></div>
+    <div class="expl"><b>Answer.</b> 16 × 20.6 MB = 329 MB. They are kept anyway during training (they are layer outputs needed for backprop), so multi-layer backends add little activation memory over last-layer ones.</div>
+  </div>
+</div>
+
+<h2>16.3 · How much of the encoder to train</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>strategy</th><th>trainable</th><th>typical use</th><th>trade-off</th></tr></thead>
+<tbody>
+<tr><td>frozen encoder</td><td>backend only (0.3–3M)</td><td>quick baselines, very large encoders, MHFA-style strong backends</td><td>cheapest; weaker with simple backends, because the encoder was never told what spoofing is</td></tr>
+<tr><td>full fine-tuning</td><td>all ~317M</td><td>SSL-AASIST, XLSR-Conformer, TCM, XLSR-Mamba, XLSR-MamBo</td><td>best results in published tables; 5 GB of static state; tiny learning rate essential</td></tr>
+<tr><td>freeze the conv encoder, train the transformer</td><td>~311M</td><td>common default in speech fine-tuning (HuBERT, MHFA)</td><td>the conv encoder is generic; freezing it saves memory and is rarely worse</td></tr>
+<tr><td>layer-wise learning-rate decay</td><td>all, at different rates</td><td>MHFA (speaker verification)</td><td>lower layers change slowly, upper layers adapt</td></tr>
+<tr><td>L2 towards pre-trained weights</td><td>all, regularised</td><td>MHFA</td><td>limits forgetting on small data</td></tr>
+<tr><td>adapters / LoRA</td><td>~1% of parameters</td><td>parameter-efficient variants</td><td>cheap per task; usually slightly below full fine-tuning</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="mathblock">
+LR<sub>l</sub> = LR<sub>1</sub> · ξ<sup>l − 1</sup>,&nbsp;&nbsp; l = 1…L&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ℒ = ℒ<sub>task</sub> + λ <span class="op">Σ</span><sub>j</sub> (θ<sub>j</sub> − θ<sub>j</sub><sup>pre</sup>)<sup>2</sup>
+<span class="lbl">MHFA (Peng et al. 2022): ξ &gt; 1 gives top layers higher rates; λ = 10<sup>−4</sup> in the paper. With ξ = 1.1 over 24 layers, the top layer's rate is 1.1<sup>23</sup> = 8.95× the bottom one's</span>
+</div>
+
+<p>Low-rank adaptation (LoRA) on the query and value projections with rank r = 8 adds 2 × (1024 × 8 + 8 × 1024) = 32,768 parameters per layer,
+786,432 for 24 layers, 0.25% of the encoder; the pre-trained weights stay frozen and the adapters learn a small correction W + BA.</p>
+
+<div class="box gotcha">
+<span class="t">Train mode inside a frozen encoder</span>
+<p style="margin-bottom:0">Freezing parameters (<code>requires_grad=False</code>) does not turn off dropout or switch normalisation to inference behaviour.
+If the encoder module is left in <code>train()</code> mode, its dropout (0.1 in the transformer) stays active, and the "frozen" features change
+randomly between epochs and between training and test. Put frozen modules in <code>eval()</code> explicitly, and check that the call that loads or moves
+the encoder does not reset its mode.</p>
+</div>
+
+<h2>16.4 · Input normalisation and length</h2>
+
+<ul>
+<li><b>Waveform normalisation.</b> The Large-family checkpoints (XLS-R, MMS, HuBERT Large, WavLM Large) were pre-trained on per-utterance
+zero-mean, unit-variance waveforms (<code>do_normalize=True</code> in their feature extractors); wav2vec 2.0 Base was not. Mismatch does not
+error; it shifts every activation. Note also that per-utterance normalisation removes absolute level, a cue (and a shortcut) for the detector.</li>
+<li><b>Training crops.</b> 64,600 samples (AASIST, SSL-AASIST, XLSR-Conformer, TCM, XLSR-Mamba) give 201 frames; XLSR-MamBo uses 66,800 (208 frames).
+Short clips are tiled, long ones cropped (randomly during training in most code).</li>
+<li><b>Evaluation length.</b> The encoder accepts any length, so a system can score the whole utterance ("variable-length") or the first 64,600
+samples ("fixed"). The TCM paper reports both: 2021 LA EER 1.03% fixed, 1.18% variable; 2021 DF 2.06% fixed, 2.25% variable. Backends with a CLS
+token or attentive pooling handle variable length naturally; AASIST's positional parameter pos_S is sized to the fixed crop's frequency nodes and
+is unaffected by length, but its graph pooling ratios act on whatever number of temporal nodes arrives.</li>
+</ul>
+
+<h2>16.5 · Memory: where it goes and how to cut it</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>component (XLS-R 300M, 4 s crops)</th><th class="num">per clip</th><th class="num">batch 20</th></tr></thead>
+<tbody>
+<tr><td>weights + grads + Adam state (fp32)</td><td class="num">—</td><td class="num">5.0 GB (fixed)</td></tr>
+<tr><td>transformer activations (fp32, Ex. 12.4)</td><td class="num">≈ 340 MB</td><td class="num">≈ 6.8 GB</td></tr>
+<tr><td>conv encoder activations (fp32, 7 layers × 512 channels; first layer 12,919 frames)</td><td class="num">≈ 100 MB</td><td class="num">≈ 2 GB</td></tr>
+<tr><td>backend</td><td class="num">small</td><td class="num">&lt; 0.5 GB</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Levers, in order of how much they save: bf16 autocast (halves activations; XLSR-MamBo trains in bf16/fp32 mixed precision), freezing the conv
+encoder (removes its gradient buffers and most of its saved activations), gradient checkpointing (store only each layer's input, 24 × 201 × 1024
+× 4 B ≈ 20 MB per clip, and recompute inside the layer during backward, at about one extra forward pass of compute), smaller batches with
+gradient accumulation.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · fine-tuning choices">
+  <div class="qitem" data-answer="1">
+    <div class="qq">A team freezes XLS-R (requires_grad=False) but forgets model.eval() on it. What happens?</div>
+    <div class="opts"><div class="opt">Nothing; frozen means deterministic</div><div class="opt">Transformer dropout stays active, so the backend trains on randomly perturbed features and is evaluated on different ones if the mode is set correctly at test time</div><div class="opt">The encoder is fine-tuned anyway</div><div class="opt">The batch norm statistics update</div></div>
+    <div class="expl"><b>Answer.</b> requires_grad controls gradients, not stochastic layers. XLS-R has no BatchNorm (LayerNorm only), so nothing updates; the issue is dropout noise.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">With LR<sub>1</sub> = 10<sup>−6</sup> and ξ = 1.2 over 24 layers, what is the top layer's learning rate?</div>
+    <div class="opts"><div class="opt">1.2 × 10<sup>−6</sup></div><div class="opt">2.4 × 10<sup>−5</sup></div><div class="opt">10<sup>−6</sup></div><div class="opt">about 6.6 × 10<sup>−5</sup> (1.2<sup>23</sup> = 66.2)</div></div>
+    <div class="expl"><b>Answer.</b> Geometric growth compounds quickly; ξ near 1.05–1.1 is gentler (1.1<sup>23</sup> ≈ 9). Choose ξ so the top rate is still small for a pre-trained model.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why might a detector score whole utterances differently from 4 s crops even with a length-agnostic backend?</div>
+    <div class="opts"><div class="opt">Training only showed it 201-frame sequences; longer sequences change attention statistics, pooling averages and the amount of silence and speech seen</div><div class="opt">The encoder cannot process longer inputs</div><div class="opt">The sampling rate changes</div><div class="opt">It cannot; the results must be identical</div></div>
+    <div class="expl"><b>Answer.</b> The architecture accepts any length; the trained function was fitted on one length. The TCM numbers show the effect is real but modest.</div>
+  </div>
+</div>
+
+<h2>16.6 · The interface every backend implements</h2>
+
+<pre><code>class Detector(nn.Module):
+    def __init__(self, ssl, backend, d=144, use_all_layers=False):
+        super().__init__()
+        self.ssl, self.backend = ssl, backend
+        self.mix = LayerWeightedSum(25, 1024) if use_all_layers else None
+        self.proj = nn.Linear(1024, d)
+    def forward(self, wav):                                     # (B, N) float32, 16 kHz, normalised per clip
+        out = self.ssl(wav, output_hidden_states=self.mix is not None)
+        h = self.mix(torch.stack(out.hidden_states)) if self.mix else out.last_hidden_state   # (B, T, 1024)
+        return self.backend(self.proj(h))                       # (B, T, d) -> (B, 2)</code></pre>
+
+<p>Chapters 17–21 are five implementations of <code>backend</code>: AASIST's graph attention (which first reshapes (B, T, d) into a 2-D map),
+pooling and MHFA, Conformer with TCM, and the Mamba family. (MHFA replaces both <code>mix</code> and <code>backend</code>, since it weights layers itself.)</p>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Read <span class="shp">(<b data-axis="vocab">L</b>, <b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span>; take the last state or combine layers with softmax weights over normalised states.</li>
+<li>Fine-tune the whole encoder at 10<sup>−6</sup>–10<sup>−5</sup>, or freeze it and use a stronger backend; LLRD and L2-SP sit in between; LoRA r = 8 on Q, V is 0.25% of parameters.</li>
+<li>Normalise the waveform the way the checkpoint was pre-trained. Report fixed-crop and full-length evaluation separately.</li>
+<li>Memory: 5 GB static + ≈ 340 MB per clip of transformer activations (fp32); bf16, frozen conv encoder and checkpointing are the levers.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">16.1</span><span class="ti">Probe every layer</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>With a frozen XLS-R 300M, extract all 25 hidden states for 2019 LA train and dev (crops of 64,600), mean-pool over time, and train one logistic
+regression per layer. Plot dev EER against layer.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>A curve with its minimum well below the top of the stack, often in the lower-middle layers, and a rise towards the last layers. Repeat with per-layer
+LayerNorm and attentive pooling instead of mean pooling: the curve shifts down but its shape usually persists.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">16.2</span><span class="ti">Read the learned layer weights</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Train a detector with <code>LayerWeightedSum</code> and a small backend, once with the encoder frozen and once fine-tuned. Predict how softmax(w) differs,
+then plot both.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Frozen: weight concentrates on the layers that probed best in 16.1. Fine-tuned: weights are flatter or shift upward, because fine-tuning moves useful
+information up the stack. Layer weights explain a model only in the frozen case.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">16.3</span><span class="ti">Memory plan for one GPU</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>You have 24 GB. Using §16.5, find the largest batch of 4 s crops for full fine-tuning of XLS-R 300M in (a) fp32, (b) bf16 activations with fp32 master weights,
+(c) (b) plus gradient checkpointing.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>(a) (24 − 5 − ~1 workspace)/0.44 GB ≈ 40, but real allocator overheads make ~20–24 safe. (b) activations halve: ~0.22 GB per clip → about 2× the batch. (c) about 20 MB stored
+per clip plus one layer's working set: batch is then limited by the conv encoder's activations and the backend, often 100+. These match the order of magnitude of the
+published batch sizes (14–32) given older GPUs and fp32.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">16.4</span><span class="ti">LoRA on XLS-R</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Add rank-8 LoRA to the query and value projections of all 24 layers (freeze everything else in the encoder), keep the backend fully trainable, and compare EER
+and training memory with full fine-tuning on a subset of 2019 LA.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>786,432 encoder parameters train. Optimiser state shrinks from 5 GB to a few MB for the encoder; activations are unchanged (they are still needed for backprop through
+the frozen layers). EER is usually somewhat worse than full fine-tuning and much better than a frozen encoder.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">16.5</span><span class="ti">Normalisation mismatch</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Feed XLS-R 300M un-normalised waveforms (peak ~0.1, std ~0.02) instead of unit-variance ones, frozen, and compare the norms of each layer's hidden states and the
+probe EERs of 16.1. Predict the effect first.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The first conv layer's LayerNorm partially absorbs the scale (it normalises over channels per frame), so later layers change less than one might fear, but the
+representation is not identical and probe EERs shift. The safe rule remains: match the pre-training preprocessing.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>J. Peng, O. Plchot, T. Stafylakis, L. Mošner, L. Burget and J. Černocký, "An attention-based backend allowing efficient fine-tuning of transformer models for speaker verification", SLT 2022, <a href="https://arxiv.org/abs/2210.01273">arXiv:2210.01273</a> (layer weighting, LLRD, L2 regularisation).</li>
+<li>Q. Zhang, S. Wen and T. Hu, "Audio deepfake detection with self-supervised XLS-R and SLS classifier", ACM Multimedia 2024.</li>
+<li>A. Pasad, J.-C. Chou and K. Livescu, "Layer-wise analysis of a self-supervised speech representation model", ASRU 2021.</li>
+<li>S. Yang et al., "SUPERB", Interspeech 2021 (weighted-sum probing protocol).</li>
+<li>E. J. Hu et al., "LoRA: low-rank adaptation of large language models", ICLR 2022.</li>
+<li>D.-T. Truong et al., "Temporal-channel modeling in multi-head self-attention for synthetic speech detection", Interspeech 2024 (fixed versus variable-length results).</li>
+<li>Reference code: <code>vdd/models.py</code> (w2v_frames, transformer_layer_params) · tests: <code>tests/test_vdd.py</code>.</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("16");</script>
+</body>
+</html>

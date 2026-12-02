@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 15 — HuBERT and WavLM: Predicting Hidden Units</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>15 · HuBERT and WavLM: Predicting Hidden Units</h1>
+<p class="lead">HuBERT and WavLM keep wav2vec 2.0's network and change what it is trained to predict. Instead of learning targets
+and contrasting them against distractors, HuBERT clusters features offline with k-means and trains the network to classify the
+cluster of each masked frame, then re-clusters its own hidden layers and repeats. WavLM keeps that objective, adds a gated relative
+position bias inside attention, and corrupts its inputs by mixing in other speakers and noise while still asking for the clean
+targets. This chapter derives both objectives with their exact settings and shows what each change does to the representation a
+detector reads.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch13-wav2vec2.html">Ch&nbsp;13</a> &mdash; the shared architecture, masking<br><a href="ch05-mel-mfcc.html">Ch&nbsp;05</a> &mdash; 39-d MFCCs, HuBERT's first targets<br><a href="ch12-transformer.html">Ch&nbsp;12</a> &mdash; attention logits, positional schemes<div class="sep"></div><span class="k">Leads to</span><a href="ch16-ssl-frontend.html">Ch&nbsp;16</a> &mdash; choosing and using a front end<br><a href="ch18-pooling-mhfa.html">Ch&nbsp;18</a> &mdash; MHFA, designed on WavLM<div class="sep"></div><span class="k">Why this chapter</span>WavLM is the strongest SSL model for speaker tasks and a frequent alternative front end; knowing its objective explains when it helps a detector and when it does not.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">HuBERT predicts, for every masked frame, which of C clusters its unmasked feature belongs to, using a softmax over
+C codeword embeddings with cosine similarity at τ = 0.1, and computes the loss only on masked frames. Iteration 1 clusters 39-dimensional
+MFCCs into 100 classes; iteration 2 clusters the 6th-layer outputs of the iteration-1 model into 500; HuBERT Large and X-Large are trained
+once on 60,000 hours with 500 clusters from the 9th layer of the iteration-2 Base model, and have 317M and 964M parameters. WavLM adds a
+relative position bias to every attention logit, gated by the query: r<sub>i−j</sub> = d<sub>i−j</sub> + g<sub>update</sub>·d<sub>i−j</sub> + (1 − g<sub>update</sub>)·w·g<sub>reset</sub>·d<sub>i−j</sub>,
+with d from 320 log-spaced buckets of offsets up to 800 frames, shared across layers. During pre-training, 20% of utterances are overlaid
+with a segment of another utterance (energy ratio uniform in −5…5 dB) or, with probability 10% for Base+ and Large, with noise (−5…20 dB),
+and the model must predict the pseudo-labels of the <b>original</b> speech. WavLM Large (24 × 1024, 316.62M parameters) is trained on 94K
+hours (60K LibriLight, 10K GigaSpeech, 24K VoxPopuli English). The denoising objective teaches the network to separate a primary voice from
+interference, which helps speaker and robustness tasks; for detection it is an alternative to XLS-R, not a strict improvement.</p>
+</div>
+
+<h2>15.1 · HuBERT: masked prediction of offline clusters</h2>
+
+<p>The idea: if we had frame-level phone labels, BERT-style masked prediction would be easy to train. We do not, so make labels by
+clustering acoustic features, train, then make better labels from the trained model's own hidden states.</p>
+
+<div class="mathblock">
+p(c | X̃, t) = <span class="frac"><span class="n">exp( cos(A o<sub>t</sub>, e<sub>c</sub>) / τ )</span><span class="d"><span class="op">Σ</span><sub>c′=1</sub><sup>C</sup> exp( cos(A o<sub>t</sub>, e<sub>c′</sub>) / τ )</span></span>,&nbsp;&nbsp; τ = 0.1
+<br>
+L = α L<sub>m</sub> + (1 − α) L<sub>u</sub>,&nbsp;&nbsp; L<sub>m</sub> = −<span class="op">Σ</span><sub>t ∈ masked</sub> log p(z<sub>t</sub> | X̃, t),&nbsp;&nbsp; α = 1
+<span class="lbl">o<sub>t</sub> transformer output, A a projection (to 256 / 768 / 1024 dims for Base / Large / X-Large), e<sub>c</sub> a learned embedding per cluster, z<sub>t</sub> the frame's cluster label</span>
+</div>
+
+<p>Compared with wav2vec 2.0 (Chapter 13) there is no quantizer, no Gumbel softmax, no distractor sampling and no diversity loss:
+targets are fixed integers from k-means, and the loss is an ordinary C-way classification. Setting α = 1 (loss on masked frames only)
+worked best in the paper: the network must infer hidden content from context, which forces it to model language-like structure
+over the acoustic units.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>stage</th><th>features clustered</th><th class="num">clusters C</th><th>training</th></tr></thead>
+<tbody>
+<tr><td>Base, iteration 1</td><td>39-d MFCC (13 + Δ + ΔΔ, Chapter 5) of LibriSpeech 960 h</td><td class="num">100</td><td>250k steps</td></tr>
+<tr><td>Base, iteration 2</td><td>layer-6 outputs of the iteration-1 model (k-means fit on 10% of the data)</td><td class="num">500</td><td>400k steps</td></tr>
+<tr><td>Large (317M) and X-Large (964M)</td><td>layer-9 outputs of the iteration-2 Base model</td><td class="num">500</td><td>400k steps on 60K h LibriLight (128 / 256 GPUs)</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Masking for all configurations: span l = 10, p = 8% of frames chosen as span starts. Adam β = (0.9, 0.98), 8% warm-up, linear decay; peak rates
+5 × 10<sup>−4</sup>, 1.5 × 10<sup>−3</sup>, 3 × 10<sup>−3</sup> for Base, Large, X-Large (Hsu et al. 2021, §IV).</p>
+
+<div class="example">
+<span class="t">Worked example: the target pipeline for one utterance, with shapes</span>
+<div class="step"><div class="i">1</div><div>A 4.04 s clip, 64,600 samples. MFCC at 10 ms: (39, 404) frames. HuBERT's labels must match the encoder's 20 ms frame rate (201 frames), so the MFCC frames are taken at the encoder rate in practice (every other 10 ms frame), giving 201 labels.</div></div>
+<div class="step"><div class="i">2</div><div>k-means with 100 centroids in 39-d space: labels z ∈ {0…99}<sup>201</sup>.</div></div>
+<div class="step"><div class="i">3</div><div>Encoder: (B, 64600) → (B, 201, 768); about 57% of frames masked (p = 8%, so 1 − 0.92<sup>10</sup> = 56.6% before edge effects). Output o (B, 201, 768) → A → (B, 201, 256) → cosine with 100 embeddings (100, 256) → logits (B, 201, 100) → cross-entropy at the masked positions only.</div></div>
+<div class="step"><div class="i">4</div><div>Iteration 2: run the trained model, take layer 6 (B, 201, 768), k-means with 500 centroids, new labels, retrain from scratch.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · HuBERT">
+  <div class="qitem" data-answer="2">
+    <div class="qq">What is the shape of HuBERT Large's prediction logits for a batch of 8 crops of 64,600 samples?</div>
+    <div class="opts"><div class="opt">(8, 201, 1024)</div><div class="opt">(8, 201, 100)</div><div class="opt">(8, 201, 500)</div><div class="opt">(8, 500)</div></div>
+    <div class="expl"><b>Answer.</b> One distribution over C = 500 clusters per frame. 1024 is the hidden width; 100 clusters belong to Base iteration 1. The loss uses only the masked rows.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">With p = 8% and span 10, what fraction of frames is masked (ignoring edges)?</div>
+    <div class="opts"><div class="opt">1 − 0.92<sup>10</sup> = 56.6%</div><div class="opt">8%</div><div class="opt">80%</div><div class="opt">49%</div></div>
+    <div class="expl"><b>Answer.</b> Same derivation as Chapter 13: a frame is unmasked only if none of the 10 starts that could cover it fired. 49% is wav2vec 2.0's value at p = 6.5%.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why re-cluster hidden states from layer 6 (Base) or 9 rather than the last layer?</div>
+    <div class="opts"><div class="opt">The last layer is not available</div><div class="opt">To save memory</div><div class="opt">The last layer has the most noise</div><div class="opt">The last layers specialise towards predicting the current targets; middle layers carry the most phonetically informative features, so clustering them gives better targets for the next iteration</div></div>
+    <div class="expl"><b>Answer.</b> The paper's analysis (its Appendix C) measured cluster quality per layer and found it highest around the middle; the top layers are shaped by the training targets themselves.</div>
+  </div>
+</div>
+
+<h2>15.2 · WavLM: gated relative position bias</h2>
+
+<p>WavLM keeps HuBERT's masked prediction and the convolutional positional embedding, and adds a learned bias to every attention logit
+that depends on the <b>offset</b> between query and key positions:</p>
+
+<div class="mathblock">
+a<sub>ij</sub> ∝ exp{ q<sub>i</sub>·k<sub>j</sub>/√d<sub>k</sub> + r<sub>i−j</sub> }
+<br>
+g<sup>(update)</sup><sub>i</sub>, g<sup>(reset)</sup><sub>i</sub> = σ(q<sub>i</sub>·u), σ(q<sub>i</sub>·w),&nbsp;&nbsp; r̃<sub>i−j</sub> = w·g<sup>(reset)</sup><sub>i</sub>·d<sub>i−j</sub>,&nbsp;&nbsp; r<sub>i−j</sub> = d<sub>i−j</sub> + g<sup>(update)</sup><sub>i</sub>·d<sub>i−j</sub> + (1 − g<sup>(update)</sup><sub>i</sub>)·r̃<sub>i−j</sub>
+<span class="lbl">d<sub>i−j</sub> a learnable scalar per offset bucket; u, w ∈ ℝ<sup>d<sub>k</sub></sup> learnable vectors and w a learnable scalar (the paper reuses the letter); σ the sigmoid</span>
+</div>
+
+<p>The <b>offset buckets</b> follow T5: n = 320 learnable scalars, each covering a range of offsets i − j, with ranges growing logarithmically
+up to a maximum offset m = 800 frames (16 s), beyond which all offsets share a bucket. The bias table is shared across all layers. The
+<b>gates</b> make the bias content-dependent: through g<sup>(update)</sup> and g<sup>(reset)</sup>, each query decides how strongly its attention should
+prefer nearby frames. A frame in the middle of a vowel can ask for a tight local neighbourhood; a frame at a word boundary can relax it.</p>
+
+<pre><code># shapes for one WavLM Large layer, T = 201, H = 16, d_k = 64
+scores = q @ k.transpose(-1, -2) / 8.0                   # (B, H, T, T)
+d      = bias_table[bucket(i - j)]                       # (H, T, T)   from a (320, H) table, shared by all layers
+g_up   = sigmoid(q @ u)                                  # (B, H, T, 1) per query
+g_re   = sigmoid(q @ w_vec)                              # (B, H, T, 1)
+r      = d + g_up * d + (1 - g_up) * (w_scalar * g_re * d)   # (B, H, T, T)
+attn   = softmax(scores + r, dim=-1)                     # (B, H, T, T)</code></pre>
+
+<p class="tiny">This follows the equations as printed in Chen et al. 2022 (§III-A). The released implementation computes the gates from a small
+projection of the query and differs in such details; for exact reproduction read <code>modeling_wavlm.py</code> in Hugging Face <code>transformers</code>.
+The config fields are <code>num_buckets = 320</code> and <code>max_bucket_distance = 800</code>.</p>
+
+<h2>15.3 · WavLM: denoising by utterance mixing</h2>
+
+<p>During pre-training, a batch is corrupted before it reaches the encoder, while the targets stay those of the clean primary utterance:</p>
+
+<ol>
+<li>Choose each utterance in the batch as a <b>primary</b> with probability p = 0.2 (20% of utterances are mixed).</li>
+<li>With probability p<sub>n</sub> (0 for WavLM Base, 10% for Base+ and Large) the interference is a DNS-challenge noise clip with energy ratio
+uniform in [−5, 20] dB; otherwise it is a <b>secondary utterance</b> from the batch with energy ratio uniform in [−5, 5] dB.</li>
+<li>Choose a mix length l uniformly from 1 to L/2, start positions in both clips, scale the interference to the chosen energy ratio, add.</li>
+<li>Mask as in HuBERT and predict the pseudo-labels of the primary utterance.</li>
+</ol>
+
+<p>The secondary utterance covers <b>at most half</b> of the primary, so the primary speaker always dominates the clip; the model learns to track
+the main speaker through overlap and noise. Targets: WavLM Base used labels from layer 6 of the iteration-1 HuBERT Base model; Base+ and Large
+used labels from layer 9 of the released iteration-2 HuBERT Base, trained for 1M and 700k steps on 94K hours.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>model</th><th class="num">layers × D</th><th class="num">params</th><th>data</th></tr></thead>
+<tbody>
+<tr><td>HuBERT Base</td><td class="num">12 × 768</td><td class="num">95M</td><td>LibriSpeech 960 h</td></tr>
+<tr><td>HuBERT Large / X-Large</td><td class="num">24 × 1024 / 48 × 1280</td><td class="num">317M / 964M</td><td>LibriLight 60K h</td></tr>
+<tr><td>WavLM Base / Base+</td><td class="num">12 × 768</td><td class="num">94.70M</td><td>960 h / 94K h</td></tr>
+<tr><td>WavLM Large</td><td class="num">24 × 1024</td><td class="num">316.62M</td><td>94K h: 60K LibriLight + 10K GigaSpeech + 24K VoxPopuli (English)</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Parameter counts as reported by the papers. Head counts: the papers' text gives 8 heads for the Base models, while the released configurations
+(<code>hubert-base-ls960</code>, <code>wavlm-base-plus</code>) specify 12; the Large models use 16.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · WavLM">
+  <div class="qitem" data-answer="1">
+    <div class="qq">What does WavLM ask the model to predict for a mixed input (primary + secondary speaker)?</div>
+    <div class="opts"><div class="opt">The pseudo-labels of the mixture</div><div class="opt">The pseudo-labels of the primary (clean) utterance at the masked frames</div><div class="opt">Which frames are mixed</div><div class="opt">The secondary speaker's labels</div></div>
+    <div class="expl"><b>Answer.</b> That asymmetry is the denoising: interference in, clean targets out. Because the secondary covers at most half of the clip, "primary" is well defined.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">The relative position bias table has 320 buckets and is shared across layers. How many bias parameters would per-offset, per-layer tables need for offsets up to ±800 in 24 layers, 16 heads?</div>
+    <div class="opts"><div class="opt">320</div><div class="opt">5,120</div><div class="opt">1,601</div><div class="opt">1,601 × 16 × 24 = 614,784</div></div>
+    <div class="expl"><b>Answer.</b> 1,601 offsets × 16 heads × 24 layers. Bucketing (320 instead of 1,601) and sharing across layers (×1 instead of ×24) reduce this to 320 × 16 = 5,120: precise for small offsets, coarse for large ones.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why might WavLM's denoising objective be a mixed blessing for spoofing detection?</div>
+    <div class="opts"><div class="opt">It trains the encoder to be invariant to additive interference and to focus on the dominant voice; artifacts that resemble additive noise or that live in low-level detail may be suppressed in its representation</div><div class="opt">It makes the model unable to process clean speech</div><div class="opt">It removes positional information</div><div class="opt">It doubles the frame rate</div></div>
+    <div class="expl"><b>Answer.</b> Invariance is what makes WavLM strong for speaker tasks; it can also discount exactly the "noise-like" traces some vocoders leave. Whether that hurts is empirical; fine-tuning can undo part of it.</div>
+  </div>
+</div>
+
+<h2>15.4 · Choosing between the three families for detection</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>front end</th><th>for detection, in its favour</th><th>against</th></tr></thead>
+<tbody>
+<tr><td>XLS-R 300M</td><td>most diverse data (languages, channels); the encoder behind almost every published state-of-the-art system in Chapters 17–21</td><td>no denoising, multilingual capacity spent on languages the target task may not need</td></tr>
+<tr><td>WavLM Large</td><td>strongest speaker information (SUPERB); robust to noise and overlap; MHFA was designed on WavLM</td><td>English-only data; denoising invariance may hide some artifacts</td></tr>
+<tr><td>HuBERT Large</td><td>clean, phonetically structured layers</td><td>LibriLight read speech only (one domain)</td></tr>
+<tr><td>MMS</td><td>widest language coverage</td><td>much of the added data is one genre (scripture reading)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Fusing systems built on different front ends usually beats any single one, because their errors differ (Chapter 22). When a single front
+end must be chosen, measure on data like the deployment's, with the backend you intend to use.</p>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>HuBERT: same network; targets are k-means cluster IDs; C-way softmax with cosine/τ = 0.1 on masked frames only. 100 MFCC clusters → 500 layer-6 clusters → Large/X-Large on layer-9 targets.</li>
+<li>WavLM: + gated relative position bias (320 log buckets to offset 800, shared across layers) + denoising (20% of utterances overlaid by speech at ±5 dB or noise at −5…20 dB, clean targets).</li>
+<li>Sizes: Base ~95M (12 × 768), Large ~317M (24 × 1024). HuBERT/WavLM Large and XLS-R 300M are shape-compatible: (25, B, T, 1024).</li>
+<li>For detection: XLS-R is the default, WavLM and HuBERT are strong alternatives and fusion partners.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">15.1</span><span class="ti">Make HuBERT iteration-1 targets</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>For 200 utterances, compute 39-d MFCC at a 20 ms hop (25 ms window), fit k-means with 100 centroids, and label every frame. Report the label
+entropy and the average run length of identical consecutive labels.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Entropy well below log<sub>2</sub>100 = 6.64 bits (clusters are used unevenly); runs of 2–4 frames, comparable to phone durations of 40–100 ms. These units are
+acoustic, not phonemic, but they change at roughly phone rate.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">15.2</span><span class="ti">Implement the mixing augmentation</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement WavLM's Algorithm 1 for a batch tensor (B, N): primaries chosen with p = 0.2, secondary utterance or noise (p<sub>n</sub> = 0.1), energy ratio
+sampling, mix length up to N/2, random positions. Check that the energy ratio of the mixed region matches the sampled value.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Scale the interference segment s by √(E<sub>pri</sub>/(E<sub>sec</sub>·10<sup>r/10</sup>)) where E are energies of the two segments and r the ratio in dB. Then
+10 log<sub>10</sub>(E<sub>pri</sub>/E<sub>scaled</sub>) = r exactly. Only the overlapping region changes; the rest of the primary is untouched.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">15.3</span><span class="ti">Bucketed offsets</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Implement a T5-style bidirectional bucket function with 320 buckets and max distance 800: half the buckets for each sign, the first half of those exact,
+the rest logarithmic. Which offsets share a bucket near ±100 frames? Near ±700?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>With 160 buckets per sign and 80 exact ones, offsets 0–79 are exact; from 80 to 800 the remaining 80 buckets cover a 10× range logarithmically, so
+each covers about 2.9% of the offset: near 100 a bucket spans about 3 frames, near 700 about 20 frames. Distant context is located only roughly, which is
+all attention needs.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">15.4</span><span class="ti">Predict, then measure: robustness to added noise</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Take a fine-tuned detector on XLS-R and one on WavLM Large (same backend, same recipe). Add white noise at 20, 10 and 5 dB SNR to the 2019 LA eval set.
+Predict which degrades less, then measure EER.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The denoising-pretrained encoder often degrades more gracefully under additive noise; under codecs (2021 LA/DF conditions) the comparison can go either way.
+Whatever the result, the measurement is the point: claims about front ends should come with conditions.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>W.-N. Hsu et al., "HuBERT: self-supervised speech representation learning by masked prediction of hidden units", <i>IEEE/ACM TASLP</i> 29, 2021, <a href="https://arxiv.org/abs/2106.07447">arXiv:2106.07447</a>.</li>
+<li>S. Chen et al., "WavLM: large-scale self-supervised pre-training for full stack speech processing", <i>IEEE JSTSP</i> 16(6), 2022, <a href="https://arxiv.org/abs/2110.13900">arXiv:2110.13900</a>.</li>
+<li>C. Raffel et al., "Exploring the limits of transfer learning with a unified text-to-text transformer" (T5 relative position buckets), JMLR 2020.</li>
+<li>S. Yang et al., "SUPERB: speech processing universal performance benchmark", Interspeech 2021.</li>
+<li>Hugging Face configs: <a href="https://huggingface.co/facebook/hubert-large-ll60k">hubert-large-ll60k</a>, <a href="https://huggingface.co/microsoft/wavlm-large">wavlm-large</a>, <a href="https://huggingface.co/microsoft/wavlm-base-plus">wavlm-base-plus</a>.</li>
+<li>Reference code: <code>vdd/dsp.py</code> (mfcc, deltas for the iteration-1 targets) · tests: <code>tests/test_vdd.py</code> (test_ch15_hubert).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("15");</script>
+</body>
+</html>
