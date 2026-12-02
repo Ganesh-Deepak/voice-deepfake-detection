@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 21 — Mamba Detectors: XLSR-Mamba, Fake-Mamba, XLSR-MamBo</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>21 · Mamba Detectors: XLSR-Mamba, Fake-Mamba, XLSR-MamBo</h1>
+<p class="lead">Between 2024 and 2026 a line of detectors replaced the Conformer behind XLS-R with state space layers. They differ in one
+question above all: how to make a causal recurrence see the whole clip. XLSR-Mamba runs two separate stacks, one on the reversed sequence,
+and concatenates them. Fake-Mamba builds bidirectional blocks with extra normalisation. XLSR-MamBo uses Hydra's native bidirectional mixer,
+interleaves it with attention, and studies how depth changes stability. This chapter takes each apart with shapes, and traces the
+configuration the MamBo authors selected, MamBo-3-Hydra-N3, through the released code.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch20-ssm.html">Ch&nbsp;20</a> &mdash; Mamba, Mamba-2, Hydra, Gated DeltaNet<br><a href="ch19-conformer-tcm.html">Ch&nbsp;19</a> &mdash; the XLSR-Conformer baseline<br><a href="ch18-pooling-mhfa.html">Ch&nbsp;18</a> &mdash; attention pooling<div class="sep"></div><span class="k">Leads to</span><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; the training recipe they share<br><a href="ch23-capstone.html">Ch&nbsp;23</a> &mdash; the full trace<div class="sep"></div><span class="k">Why this chapter</span>"MamBo-3-Hydra-N3" names a topology, a mixer and a depth. You should be able to draw it, count it and read its results table.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">All three systems take XLS-R 300M's last layer, project it to a small width (144 for XLSR-Mamba and Fake-Mamba,
+128 for XLSR-MamBo), stack sequence-mixing blocks, pool and classify, trained on 2019 LA with RawBoost. <b>XLSR-Mamba</b>'s DuaBiMamba keeps a
+forward column of Mamba blocks and a separate backward column on the time-reversed input, concatenates their outputs, and reaches 0.93% EER
+on 2021 LA, 1.88% on DF and 6.71% on In-the-Wild. <b>Fake-Mamba</b>'s PN-BiMamba blocks add pre-layer-normalisation around bidirectional Mamba
+paths and an FFN; with 7 blocks it reports 0.97%, 1.74% and 5.85%. <b>XLSR-MamBo</b> defines four ways to combine SSM blocks with attention and
+SwiGLU FFNs; MamBo-3 is "N SSM blocks, FFN, attention, FFN" repeated L = 5 times, and with Hydra mixers and N = 3 it reports 0.81%, 1.70% and
+4.97% with 319.37M parameters in total. The released code adds details the paper does not print: Linear(1024, 128) then RMSNorm and SiLU as the input
+projection, 4-head attention with a short causal convolution on its queries, keys and values, and a SwiGLU-scored attention pool. The paper's main
+finding beyond the headline numbers is that deeper stacks (larger N or L) reduce the variance between checkpoints on unseen generators, which matters
+more than a few hundredths of a percent of EER.</p>
+</div>
+
+<h2>21.1 · The common skeleton, and the bidirectionality problem</h2>
+
+<pre><code class="nohl">waveform (B, N) -> XLS-R 300M (fine-tuned), last layer -> (B, T, 1024)
+                -> projection to d                    -> (B, T, d)
+                -> K sequence-mixing blocks           -> (B, T, d)
+                -> pooling                            -> (B, d)
+                -> Linear(d, 2)                       -> (B, 2)</code></pre>
+
+<p>A Mamba block (Chapter 20) is causal: frame t's output depends on frames 0…t. A detector sees the whole utterance, and evidence at the end can
+inform how earlier frames are read. Three answers appear in this chapter:</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>strategy</th><th>how</th><th>used by</th></tr></thead>
+<tbody>
+<tr><td>inner bidirectional (InnBiMamba)</td><td>two SSMs share the input and output projections; one sees x, one sees flip(x); outputs summed before the output projection (Vision Mamba style)</td><td>XLSR-Mamba ablation</td></tr>
+<tr><td>external bidirectional (ExtBiMamba)</td><td>two complete Mamba blocks with their own projections; outputs added, with a residual</td><td>XLSR-Mamba ablation</td></tr>
+<tr><td>dual column (DuaBiMamba)</td><td>two separate stacks, forward and backward over the whole depth; outputs concatenated</td><td>XLSR-Mamba</td></tr>
+<tr><td>bidirectional blocks with pre-LN</td><td>PN-BiMamba: forward and backward Mamba paths inside a block, three pre-LayerNorms, an FFN</td><td>Fake-Mamba</td></tr>
+<tr><td>quasiseparable mixer</td><td>Hydra: shifted forward and backward scans plus a free diagonal, one matrix class</td><td>XLSR-MamBo</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>21.2 · XLSR-Mamba (Xiao and Das)</h2>
+
+<p>XLSR-Mamba adopts the XLSR-Conformer recipe (Chapter 19) and replaces the Conformer with N = 12 Mamba blocks at projection width 144
+(the paper also gives a feature dimension D = 256 for the BiMamba and a Conv1D kernel of 3 inside each Mamba block). Its <b>DuaBiMamba</b> runs one
+column of blocks on the frame sequence and another on the reversed sequence, and concatenates the two columns' outputs, so forward and backward
+features are fused once, at the end, rather than inside each block.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>variant (XLSR-Mamba paper, Table I)</th><th class="num">2021 LA EER / min t-DCF</th><th class="num">2021 DF EER</th><th class="num">average</th></tr></thead>
+<tbody>
+<tr><td>XLSR + Mamba (causal only)</td><td class="num">1.04 / 0.215</td><td class="num">2.54</td><td class="num">1.79</td></tr>
+<tr><td>XLSR + InnBiMamba</td><td class="num">1.54 / 0.227</td><td class="num">1.82</td><td class="num">1.68</td></tr>
+<tr><td>XLSR + ExtBiMamba</td><td class="num">0.99 / 0.212</td><td class="num">2.54</td><td class="num">1.77</td></tr>
+<tr><td><b>XLSR + DuaBiMamba</b></td><td class="num"><b>0.93 / 0.208</b></td><td class="num">1.88</td><td class="num"><b>1.41</b></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>On In-the-Wild, XLSR-Mamba reports 6.71% against 7.79% for the released XLSR-Conformer+TCM checkpoint and 8.42% for the authors' XLSR-Conformer
+reproduction. Training follows XLSR-Conformer: 64,600-sample crops, Adam at 10<sup>−6</sup>, weight decay 10<sup>−4</sup>, weighted cross-entropy, batch 20, top-5
+checkpoint averaging, early stopping at 7 epochs, RawBoost per track. The paper also measures real-time factor on an NVIDIA A5000 for utterances of
+2–10 s: XLSR-Mamba is consistently faster than XLSR-Conformer.</p>
+
+<h2>21.3 · Fake-Mamba (Xuan et al.)</h2>
+
+<p>Fake-Mamba keeps the 144-d projection and compares three ways to put bidirectional Mamba into a block: <b>TransBiMamba</b> (a Transformer block with
+BiMamba instead of MHSA), <b>ConBiMamba</b> (a Conformer block with BiMamba instead of MHSA) and <b>PN-BiMamba</b>, which adds pre-layer-normalisation
+and bidirectional feature fusion. PN-BiMamba won on every benchmark; Fake-Mamba(L) uses 7 such blocks and Fake-Mamba(S) 4.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>Fake-Mamba (paper, Table III)</th><th class="num">21 LA</th><th class="num">21 DF</th><th class="num">ITW</th></tr></thead>
+<tbody>
+<tr><td>Fake-Mamba(L), 7 PN-BiMamba blocks</td><td class="num">0.97</td><td class="num">1.74</td><td class="num">5.85</td></tr>
+<tr><td>replace blocks by Transformer, N = 7</td><td class="num">1.07</td><td class="num">2.66</td><td class="num">7.24</td></tr>
+<tr><td>replace blocks by Conformer, N = 7</td><td class="num">1.88</td><td class="num">2.66</td><td class="num">8.12</td></tr>
+<tr><td>without the three pre-LNs</td><td class="num">3.00</td><td class="num">4.13</td><td class="num">9.51</td></tr>
+<tr><td>without bidirectionality</td><td class="num">1.56</td><td class="num">3.02</td><td class="num">7.91</td></tr>
+<tr><td>without the FFN</td><td class="num">1.07</td><td class="num">2.47</td><td class="num">7.25</td></tr>
+<tr><td>without pooling</td><td class="num">2.19</td><td class="num">2.52</td><td class="num">7.37</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">EER (%), with 95% confidence intervals reported in the paper (for example ±0.08 on 21 LA, ±0.27 on ITW for the full model). The
+normalisation placement matters most: removing the pre-LNs triples the LA EER.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · bidirectional strategies">
+  <div class="qitem" data-answer="1">
+    <div class="qq">In DuaBiMamba, where do forward and backward information meet?</div>
+    <div class="opts"><div class="opt">Inside every block, by addition</div><div class="opt">Once, at the end: the outputs of a forward column and a backward column are concatenated</div><div class="opt">In shared projections</div><div class="opt">In the XLS-R encoder</div></div>
+    <div class="expl"><b>Answer.</b> Two independent stacks over the whole depth, fused by concatenation at the output. InnBiMamba shares projections; ExtBiMamba adds per block.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Fake-Mamba's ablation removes bidirectionality and 21 DF EER rises from 1.74% to 3.02%. What does that say?</div>
+    <div class="opts"><div class="opt">Mamba cannot model speech</div><div class="opt">DF is a causal task</div><div class="opt">The pre-LNs are unnecessary</div><div class="opt">Information from later frames materially helps classify a clip; a causal-only stack leaves that evidence unused</div></div>
+    <div class="expl"><b>Answer.</b> The same holds in XLSR-Mamba's Table I (causal Mamba 2.54% DF versus 1.88% with DuaBiMamba).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A result of 0.97% ± 0.08% (21 LA) for one system and 0.93% for another: what can be concluded?</div>
+    <div class="opts"><div class="opt">The difference is inside the confidence interval; the systems are not distinguishable on this test alone</div><div class="opt">The second is clearly better</div><div class="opt">The first is clearly better</div><div class="opt">Confidence intervals do not apply to EER</div></div>
+    <div class="expl"><b>Answer.</b> With ~180K trials the EER's own sampling error is about ±0.08%; differences of 0.04% need more evidence (several seeds, other test sets). Chapter 9, Exercise 9.3 derived this interval.</div>
+  </div>
+</div>
+
+<h2>21.4 · XLSR-MamBo: four topologies</h2>
+
+<p>XLSR-MamBo (Ng, Song, Wu and Xia, ACL Findings 2026) treats the back end as a design space. Every unit is built from three kinds of pre-normalised
+residual sub-block (an SSM mixer, multi-head attention, a SwiGLU FFN) and a stacking parameter N, the number of consecutive SSM sub-blocks in a unit
+(inspired by Zamba). The released code names the four topologies by their sequence of sub-blocks:</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>name</th><th>one unit (code name)</th><th>idea</th></tr></thead>
+<tbody>
+<tr><td>MamBo-1 (Mamba layer)</td><td>N × SSM, FFN <span class="tiny">(No4_Mix-n_Mamba-1MLP)</span></td><td>a Transformer layer with MHSA replaced by SSMs</td></tr>
+<tr><td>MamBo-2 (Mamer layer)</td><td>N × SSM, MHA <span class="tiny">(No5_Mix-n_Mamba-1MHA)</span></td><td>compact SSM + attention, no FFN</td></tr>
+<tr><td><b>MamBo-3</b> (Mamba-Transformer)</td><td><b>N × SSM, FFN, MHA, FFN</b> <span class="tiny">(No12_Mix_n_Mamba_1MLP_1MHA_1MLP)</span></td><td>alternate a Mamba layer and a Transformer layer</td></tr>
+<tr><td>MamBo-4 (Mamba-Mamer)</td><td>N × SSM, FFN, N × SSM, MHA <span class="tiny">(No9_Mix-n_Mamba-1MLP-n_Mamba-1MHA)</span></td><td>denser SSM-attention interleaving</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The SSM sub-block is one of Mamba (with d_state 16), Mamba-2, Hydra or Gated DeltaNet (d_state 64); attention layers are non-causal and use no
+positional encoding, relying on the SSM layers placed before them to carry order. The default stack has L = 5 units at width d = 128. A configuration
+name such as <b>MamBo-3-Hydra-N3</b> therefore reads: topology 3, Hydra as the SSM, 3 SSM sub-blocks per unit.</p>
+
+<h3>MamBo-3-Hydra-N3, traced through the released code</h3>
+
+<pre><code class="nohl">waveform                                        (B, 66800)    4.175 s crop
+XLS-R 300M (torchaudio WAV2VEC2_XLSR_300M), fine-tuned, final output   (B, 208, 1024)
+input projection: Linear(1024 -> 128, no bias), RMSNorm(128), SiLU     (B, 208, 128)
+5 units, each:                                                          (B, 208, 128) throughout
+   Hydra   (pre-RMSNorm, residual)  d_state 64, conv 7, expand 2 (inner width 256)
+   Hydra   (pre-RMSNorm, residual)
+   Hydra   (pre-RMSNorm, residual)
+   SwiGLU FFN (pre-RMSNorm, residual)   128 -> 2 x 341 -> 128
+   MHA     (pre-RMSNorm, residual)      4 heads of 32, causal depthwise conv (k 4) on q, k, v; attention non-causal
+   SwiGLU FFN (pre-RMSNorm, residual)
+final RMSNorm                                                           (B, 208, 128)
+gated attention pool: score_t = w . (SiLU(G x_t) * (V x_t)), G, V: 128 -> 341;  softmax over 208 frames   (B, 128)
+Linear(128 -> 2)                                                        (B, 2)</code></pre>
+
+<p>That is 30 sub-blocks: 15 Hydra mixers, 10 FFNs and 5 attention layers. Each Hydra mixer computes the quasiseparable map of Chapter 20 on 208 frames.
+Three details come from the code rather than the paper. The input projection is Linear → RMSNorm → SiLU (the paper describes RMSNorm then a
+linear projection). The attention module is <code>mamba_ssm</code>'s <code>MHA</code> with <code>d_conv = 4</code>, which applies a short causal depthwise
+convolution to the stacked queries, keys and values before attention: a small local, order-aware filter even though the attention has no positional
+encoding. And the Hydra block passes only d_model, d_state, d_conv and expand to the Hydra module, so Hydra's own default head dimension (64, giving 4
+heads over the 256-wide inner dimension) applies, while the paper's text gives a head dimension of 32 for its Mamba-2/Hydra/GDN layers. The SwiGLU
+FFN hidden width is ⌊8 × 128/3⌋ = 341; each FFN has 128 × 682 + 341 × 128 = 130,944 parameters; each MHA 67,968; the gated pool 87,637.</p>
+
+<p>Training (code and paper): AdamW, learning rate 10<sup>−5</sup>, β (0.9, 0.95), weight decay 0.05, 10% linear warm-up then cosine decay (to 10% of the base rate
+in the code), bf16/fp32 mixed precision, focal loss with γ = 2 and class weights [0.1, 0.9], at most 20 epochs with early stopping (patience 7), batch 32,
+RawBoost LnL + ISD for the LA model and stationary noise for the DF model; the top-5 checkpoints by validation loss are kept.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>system (XLSR-MamBo paper, Table 3)</th><th class="num">params (M)</th><th class="num">21 LA EER</th><th class="num">21 DF EER</th><th class="num">ITW EER</th></tr></thead>
+<tbody>
+<tr><td>XLSR-Conformer</td><td class="num">319.74</td><td class="num">1.38</td><td class="num">2.27</td><td class="num">—</td></tr>
+<tr><td>XLSR-Conformer + TCM</td><td class="num">319.77</td><td class="num">1.03</td><td class="num">2.06</td><td class="num">7.79</td></tr>
+<tr><td>XLSR-SLS</td><td class="num">341.49</td><td class="num">2.87</td><td class="num">1.92</td><td class="num">7.46</td></tr>
+<tr><td>XLSR-Mamba</td><td class="num">319.33</td><td class="num">0.93</td><td class="num">1.88</td><td class="num">6.71</td></tr>
+<tr><td>Fake-Mamba (L)</td><td class="num">319.72</td><td class="num">0.97</td><td class="num">1.74</td><td class="num">5.85</td></tr>
+<tr><td>MamBo-1-Mamba2-N2</td><td class="num">317.48</td><td class="num"><b>0.79</b></td><td class="num">2.01</td><td class="num">5.57</td></tr>
+<tr><td>MamBo-2-Hydra-N1</td><td class="num">316.68</td><td class="num">0.80</td><td class="num">1.84</td><td class="num">6.24</td></tr>
+<tr><td><b>MamBo-3-Hydra-N3</b></td><td class="num">319.37</td><td class="num">0.81</td><td class="num">1.70</td><td class="num"><b>4.97</b></td></tr>
+<tr><td>MamBo-4-Hydra-N1</td><td class="num">318.02</td><td class="num">0.98</td><td class="num"><b>1.43</b></td><td class="num">5.17</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">All trained on 2019 LA. The MamBo rows are the best of the top-5 checkpoints; Table 1/2 of the paper also give the average over those 5 (for
+MamBo-3-Hydra-N3: 21 LA 0.87, 21 DF 1.81, ITW 5.18) and the min t-DCF on 21 LA (0.2072 best, 0.2087 average). The authors select MamBo-3-Hydra-N3 as
+the primary configuration for its average EER over the three sets (4.75%, versus 5.53% for MamBo-4-Hydra-N1) and its parameter efficiency. With XLS-R 300M
+at about 315.4M parameters, the whole MamBo back end is about 4M.</p>
+
+<h3>What the depth study shows</h3>
+
+<p>The most useful part of the paper for practitioners is not the best row but the spread. On the DFADD flow-matching subsets (F1, F2), EERs vary by
+large factors between the top-5 checkpoints of the same run (for MamBo-4 at L = 5, Mamba's best F1 checkpoint is at 5.68% while the 5-checkpoint average is
+20.85%). Increasing stacking depth N, or backbone depth L from 5 to 7, generally made checkpoints more consistent and improved generalisation on these
+unseen generators (for example MamBo-4 with Mamba-2 and Hydra improved F1 EER by about 46% and 44% at L = 7), with exceptions (Mamba itself degraded at
+L = 7). Shallow models reach low EER on in-domain sets with high variance out of domain. The practical rule: report averages over checkpoints and seeds,
+and test on generators the model has never seen.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · XLSR-MamBo">
+  <div class="qitem" data-answer="2">
+    <div class="qq">How many Hydra mixers, FFNs and attention layers does MamBo-3-Hydra-N3 with L = 5 contain?</div>
+    <div class="opts"><div class="opt">3, 2, 1</div><div class="opt">5, 10, 5</div><div class="opt">15, 10, 5</div><div class="opt">15, 5, 5</div></div>
+    <div class="expl"><b>Answer.</b> Each unit has 3 Hydra, 2 FFN, 1 MHA; five units give 15, 10 and 5.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">The attention layers in MamBo use no positional encoding. How do they know frame order?</div>
+    <div class="opts"><div class="opt">The SSM sub-blocks before them encode position through their recurrences, and (in the released code) a short causal convolution on q, k, v adds local order</div><div class="opt">They do not need it</div><div class="opt">XLS-R removes order</div><div class="opt">The pooling restores it</div></div>
+    <div class="expl"><b>Answer.</b> The paper's stated design (inspired by MambaFormer) is to place SSMs first for implicit position; the conv on qkv is an extra local signal in the code.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why does the MamBo paper report "best / average over the top-5 checkpoints"?</div>
+    <div class="opts"><div class="opt">To inflate results</div><div class="opt">Because training is short</div><div class="opt">Because EER is noisy at 0.01% precision</div><div class="opt">Because checkpoints with nearly the same validation loss can differ widely on unseen generators; the average shows how reliable a configuration is, the best how good it can be</div></div>
+    <div class="expl"><b>Answer.</b> Selecting the best checkpoint after seeing test results is optimistic; the average is the honest estimate of what a user would get.</div>
+  </div>
+</div>
+
+<h2>21.5 · Reading the comparison honestly</h2>
+
+<ul>
+<li><b>The front end dominates the parameter count</b>: every system in the table is 316–320M parameters, of which ~315M is the same XLS-R. Back-end
+differences are a few million parameters and a few tenths of a percent of EER.</li>
+<li><b>Differences at the second decimal are often within noise</b>: the EER confidence interval on 2021 LA is about ±0.08% (Chapter 9), and seeds and
+checkpoint selection add more. In-the-Wild, with larger and more varied errors, separates the systems more clearly (7.79 → 4.97).</li>
+<li><b>Recipes differ</b>: crop length (64,600 versus 66,800), loss (weighted CE versus focal), optimiser and learning rate (Adam 10<sup>−6</sup> versus AdamW
+10<sup>−5</sup>), checkpoint selection (averaging versus best-of-5). Some of the gains attributed to architectures may belong to recipes; the papers' ablations are
+the evidence to look at.</li>
+<li><b>Speed claims</b> concern the whole system including XLS-R, whose attention dominates at long durations (Chapter 12).</li>
+</ul>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>All three: XLS-R last layer → small projection → SSM-based stack → pool → 2 classes, trained on 2019 LA with RawBoost.</li>
+<li>XLSR-Mamba: forward and backward columns of 12 Mamba blocks, concatenated (0.93 / 1.88 / 6.71). Fake-Mamba: 7 PN-BiMamba blocks with pre-LNs (0.97 / 1.74 / 5.85).</li>
+<li>MamBo-3-Hydra-N3: 5 × [3 Hydra, FFN, MHA, FFN] at d = 128, gated attention pool (0.81 / 1.70 / 4.97, 319.37M). Depth reduces checkpoint variance on unseen generators.</li>
+<li>Read tables with confidence intervals, recipes and checkpoint averages in mind.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">21.1</span><span class="ti">Build MamBo-3 in numpy, structurally</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Using <code>hydra_apply</code> (one head, random projections) as the SSM mixer, <code>mha</code> for attention and a SwiGLU FFN, assemble one MamBo-3 unit with N = 3 and
+pre-RMSNorm residuals, and run it on (1, 208, 128). Check that every sub-block preserves the shape and count the sub-blocks for L = 5.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Each sub-block computes x ← x + f(RMSNorm(x)). One unit: 3 Hydra, FFN, MHA, FFN; L = 5 gives 30 sub-blocks. A real Hydra mixer adds in/out projections, a conv of width 7
+and multiple heads around the scans; the structural test is the same.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">21.2</span><span class="ti">Count the gated pool and the FFNs</span><span class="lvl">essential</span></div>
+<div class="eb"><p>From the code description, compute parameters of the gated attention pool, one SwiGLU FFN and one MHA (with its depthwise conv) at d = 128, and the total for
+these three kinds of sub-block across MamBo-3 with L = 5.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Pool: 128 × 682 + 341 = 87,637. FFN: 130,944; ten of them: 1,309,440. MHA: qkv 128 × 384 + 384 = 49,536, conv 384 × 4 + 384 = 1,920, out 128 × 128 + 128 = 16,512 → 67,968;
+five: 339,840. Together with the input projection (131,072 + 128 RMSNorm) and classifier (258), that is about 1.87M before the 15 Hydra mixers, consistent with a back end of about 4M.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">21.3</span><span class="ti">Predict, then measure: checkpoint variance</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Train any two back ends of different depth (for example MamBo-3 with N = 1 and N = 3, or a 2-block and a 7-block Conformer) with the same recipe, keep the top-5
+checkpoints by validation loss, and evaluate all of them on In-the-Wild. Predict which configuration has the larger spread.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Following the MamBo study, the shallower model tends to have the larger spread on out-of-domain data, though not always. The measurement teaches you to report
+mean ± spread, and to prefer weight averaging (Chapter 10) over picking one checkpoint.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">21.4</span><span class="ti">Is the difference significant?</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>In-the-Wild has 31,778 utterances (about 19,963 bona fide and 11,816 spoof). Compute the 95% interval half-width of an EER of 5% using the formula Fake-Mamba uses,
+EER ± 1.96σ with σ = √(0.5·EER(1 − EER)(n<sub>r</sub> + n<sub>f</sub>)/(n<sub>r</sub>n<sub>f</sub>)). Is 4.97% versus 5.85% a meaningful difference?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>(n<sub>r</sub> + n<sub>f</sub>)/(n<sub>r</sub>n<sub>f</sub>) = 31,779/(19,963 × 11,816) = 1.347 × 10<sup>−4</sup>; σ = √(0.5 × 0.0475 × 1.347 × 10<sup>−4</sup>) = 0.00179; ± 0.35%. A gap of 0.88% is about 2.5
+half-widths: likely real for these checkpoints, though seeds and recipes still matter. (The class counts here are approximate; use the dataset's protocol file.)</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>K.-H. Ng, T. Song, Y. Wu and Z. Xia, "XLSR-MamBo: scaling the hybrid Mamba-attention backbone for audio deepfake detection", Findings of ACL 2026, <a href="https://arxiv.org/abs/2601.02944">arXiv:2601.02944</a>; code: <a href="https://github.com/saki-ciallo/XLSR-MamBo">github.com/saki-ciallo/XLSR-MamBo</a> (model_build.py, modules/, train.py, train_config.py).</li>
+<li>Y. Xiao and R. K. Das, "XLSR-Mamba: a dual-column bidirectional state space model for spoofing attack detection", <a href="https://arxiv.org/abs/2411.10027">arXiv:2411.10027</a>.</li>
+<li>Xuan et al., "Fake-Mamba: real-time speech deepfake detection using bidirectional Mamba as self-attention's alternative", <a href="https://arxiv.org/abs/2508.09294">arXiv:2508.09294</a>.</li>
+<li>Y. Chen et al., "RawBMamba: end-to-end bidirectional state space model for audio deepfake detection", Interspeech 2024.</li>
+<li>X. Zhang et al., "Mamba in speech: towards an alternative to self-attention", 2024 (InnBiMamba and ExtBiMamba).</li>
+<li>J. Park et al., "Can Mamba learn how to learn?" (MambaFormer), ICML 2024 · P. Glorioso et al., "Zamba", 2024.</li>
+<li>Reference code: <code>vdd/ssm.py</code> (hydra_apply, ssd_recurrent, gated_delta_recurrent), <code>vdd/models.py</code> (mha, mamba_block_params) · tests: <code>tests/test_vdd.py</code> (test_ch21_mambo).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("21");</script>
+</body>
+</html>

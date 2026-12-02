@@ -70,12 +70,13 @@ e<sub>t</sub> = vᵀ tanh(W x<sub>t</sub> + b),&nbsp;&nbsp; α<sub>t</sub> = <sp
 useful diagnostic: if most weight lands in leading silence, the model has found the shortcut of Chapter 9.</p>
 
 <h3>Gated attention pooling</h3>
-<p>XLSR-MamBo's paper says its frame features are aggregated by "gated attention pooling" without printing the equation. The standard gated
-form (Ilse, Tomczak and Welling 2018) multiplies a tanh branch by a sigmoid gate before scoring:</p>
+<p>XLSR-MamBo's paper says its frames are aggregated by "gated attention pooling". The released code (<code>modules/step3_pooling_outputs.py</code>,
+<code>GatedAttentionPool</code>) scores each frame with a SwiGLU unit instead of a single tanh layer:</p>
 <div class="mathblock">
-e<sub>t</sub> = wᵀ( tanh(V x<sub>t</sub>) ⊙ σ(U x<sub>t</sub>) ),&nbsp;&nbsp; α = softmax<sub>t</sub>(e),&nbsp;&nbsp; z = <span class="op">Σ</span><sub>t</sub> α<sub>t</sub>x<sub>t</sub>
-<span class="lbl">the gate lets the score be near zero for frames where tanh alone would saturate; check the released MamBo code for its exact variant</span>
+e<sub>t</sub> = wᵀ( SiLU(G x<sub>t</sub>) ⊙ (U x<sub>t</sub>) ),&nbsp;&nbsp; α = softmax<sub>t</sub>(e),&nbsp;&nbsp; z = <span class="op">Σ</span><sub>t</sub> α<sub>t</sub>x<sub>t</sub>
+<span class="lbl">G, U: d → ⌊8d/3⌋ (one fused Linear(d, 2·341) at d = 128, no bias), w: 341 → 1; then dropout 0.1. Output (B, d), a weighted mean only (no standard deviation)</span>
 </div>
+<p>It is the gated form of Ilse, Tomczak and Welling (2018) with SiLU in place of tanh and sigmoid; at d = 128 it has 87,637 parameters.</p>
 
 <h2>18.3 · Multi-head attentive pooling</h2>
 

@@ -362,6 +362,17 @@ def test_ch20_delta_rule():
     assert 12 * (18432 + 3456) == 262656 and 2 * 3000 * 144 * 4 * 12 == 41472000
 
 
+def test_ch21_mambo():
+    d = 128; h = int(8 * d / 3)
+    assert h == 341 and d * 2 * h + h * d == 130944 and d * 2 * h + h == 87637
+    assert d * 3 * d + 3 * d + 3 * d * 4 + 3 * d + d * d + d == 67968
+    assert w2v_frames(66800) == 208 and w2v_frames(64000) == 199
+    sub_blocks = 5 * (3 + 1 + 1 + 1)
+    assert sub_blocks == 30
+    sigma = np.sqrt(0.5 * 0.05 * 0.95 * (19963 + 11816) / (19963 * 11816))
+    assert close(1.96 * sigma, 0.0035, 1e-4)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     bad = 0
