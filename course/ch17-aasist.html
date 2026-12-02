@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 17 — Graph Attention and AASIST</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>17 · Graph Attention and AASIST</h1>
+<p class="lead">AASIST (Jung et al. 2022) became the reference backend of the field: 297K parameters, 0.83% EER on ASVspoof 2019 LA
+from raw waveforms, and later, behind XLS-R, the SSL-AASIST system that reaches 0.82% on 2021 LA. Its ideas are specific and worth
+understanding exactly: build one graph whose nodes are frequency bands and another whose nodes are time segments, let attention flow
+within and between them, keep a "stack" node that collects everything, and run two such branches in parallel, keeping the element-wise
+maximum. This chapter traces every tensor through the released code, for the raw-waveform model and for the SSL version, and derives each
+layer's equations.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; sinc front end, RawNet2 residual blocks<br><a href="ch12-transformer.html">Ch&nbsp;12</a> &mdash; attention as weighted averaging<br><a href="ch16-ssl-frontend.html">Ch&nbsp;16</a> &mdash; the SSL interface<div class="sep"></div><span class="k">Leads to</span><a href="ch19-conformer-tcm.html">Ch&nbsp;19</a> &mdash; temporal-channel modelling inside attention<br><a href="ch23-capstone.html">Ch&nbsp;23</a> &mdash; AASIST in the full trace<div class="sep"></div><span class="k">Why this chapter</span>"XLSR-AASIST" is the baseline in every results table of Chapters 19–21. You should be able to rebuild it from the shapes.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">A RawNet2-style encoder turns 64,600 samples into a feature map F of shape (B, 64, 23, 29): 64 channels over 23
+frequency-like rows and 29 time columns. Taking max|F| over time gives 23 <b>spectral nodes</b> and max|F| over frequency gives 29 <b>temporal
+nodes</b>, each a 64-d vector; a graph attention layer on each (temperature 2) followed by graph pooling keeps 11 and 20 nodes. A <b>graph
+attention layer</b> scores node pairs by w<sup>T</sup>tanh(W(x<sub>i</sub> ⊙ x<sub>j</sub>)), softmaxes, aggregates, and adds a separate projection of the node itself.
+The <b>HS-GAL</b> joins both node types into one graph with three attention vectors (spectral–spectral, temporal–temporal, cross-type) plus a
+<b>stack node</b> that receives from all nodes but sends to none; two HS-GALs with pooling form a branch, and the <b>max graph operation</b> runs two
+branches and keeps their element-wise maximum. The readout concatenates max and mean of each node type and the stack node, (B, 5 × 32) =
+(B, 160), then Linear(160, 2). SSL-AASIST replaces the sinc encoder with XLS-R plus Linear(1024, 128), treats the (128, 201) map as an image,
+and replaces the max-based node extraction with learned attention pooling.</p>
+</div>
+
+<h2>17.1 · From waveform to a spectro-temporal feature map</h2>
+
+<p>AASIST's encoder is Chapter 11's RawNet2 front end, slimmed. The shapes for a batch of B crops (from the released
+<code>models/AASIST.py</code> and <code>config/AASIST.conf</code>, asserted in <code>test_ch17_aasist_trace</code>):</p>
+
+<pre><code class="nohl">waveform                                   (B, 64600)
+sinc conv, 70 FIXED mel-spaced band-passes, 129 taps    (B, 70, 64472)      config says 128; code forces odd
+unsqueeze: treat filters x time as an image        (B, 1, 70, 64472)
+|x|, max_pool2d(3, 3), BN2d(1), SELU               (B, 1, 23, 21490)
+residual block 1 (1 -> 32 ch), each block ends with MaxPool2d((1, 3))  (B, 32, 23, 7163)
+residual block 2 (32 -> 32)                        (B, 32, 23, 2387)
+residual block 3 (32 -> 64)                        (B, 64, 23, 795)
+residual blocks 4, 5, 6 (64 -> 64)                 (B, 64, 23, 265) -> 88 -> F (B, 64, 23, 29)</code></pre>
+
+<p>Each residual block: BN, SELU, Conv2d kernel (2, 3) padding (1, 1), BN, SELU, Conv2d kernel (2, 3) padding (0, 1), a 1×(1, 3) conv on the skip when
+channels change, sum, then MaxPool2d((1, 3)). The (2, 3) kernels with that padding keep the frequency size at 23 and the time size before pooling; the pool
+divides time by 3 six times: 21,490 → 29. So the final F has <b>23 rows that descend from the 70 sinc bands</b> (pooled by 3) and <b>29 columns that each
+summarise about 139 ms</b>. Both axes are meaningful, which is what makes the two graphs possible.</p>
+
+<div class="box gotcha">
+<span class="t">Two quirks in the released code</span>
+<p style="margin-bottom:0">The sinc filters are a plain tensor, not an <code>nn.Parameter</code>: they are fixed, as in anti-spoofing RawNet2 (Chapter 11). And in
+the residual blocks after the first, the code computes BN and SELU on the input and then applies the first convolution to the <b>raw</b> input, so
+that BN's output is unused (its running statistics still update). Reimplementations that "fix" this are not the published model.</p>
+</div>
+
+<h2>17.2 · Graph attention, from the equation</h2>
+
+<p>A graph here is a set of N nodes, each a D-dimensional vector, with every node connected to every other (a fully connected graph). A graph
+attention layer updates each node from all of them. AASIST's version (from RawGAT-ST and the released code):</p>
+
+<div class="mathblock">
+e<sub>ij</sub> = w<sup>T</sup> tanh( W<sub>att</sub> (x<sub>i</sub> ⊙ x<sub>j</sub>) ) / τ,&nbsp;&nbsp;&nbsp; α<sub>ij</sub> = softmax<sub>j</sub>(e<sub>ij</sub>)
+<br>
+x′<sub>i</sub> = SELU( BN( W<sub>with</sub> <span class="op">Σ</span><sub>j</sub> α<sub>ij</sub> x<sub>j</sub> + W<sub>without</sub> x<sub>i</sub> ) )
+<span class="lbl">⊙ is element-wise: the pair score depends on which features the two nodes share. τ is a temperature: 2 for the spectral/temporal layers, 100 for HS-GAL</span>
+</div>
+
+<p>Compare with Chapter 12: queries and keys are replaced by the element-wise product of the two nodes, so the score is symmetric (e<sub>ij</sub> = e<sub>ji</sub>),
+and the update keeps a separate path for the node itself (W<sub>without</sub>x<sub>i</sub>), like a residual connection with its own projection. Shapes for N nodes:
+pairwise products (B, N, N, D), scores (B, N, N), aggregated (B, N, D), output (B, N, D′).</p>
+
+<div class="example">
+<span class="t">Worked example: three nodes, D = 2</span>
+<p>Nodes x = [[1, 0], [0, 1], [1, 1]], W<sub>att</sub> = I, w = [1, 1].</p>
+<div class="step"><div class="i">1</div><div>Pair scores w<sup>T</sup>tanh(x<sub>i</sub> ⊙ x<sub>j</sub>): [[0.762, 0, 0.762], [0, 0.762, 0.762], [0.762, 0.762, 1.523]]. Nodes 1 and 2 share no feature, so their score is 0.</div></div>
+<div class="step"><div class="i">2</div><div>Softmax with τ = 2: [[0.373, 0.255, 0.373], [0.255, 0.373, 0.373], [0.289, 0.289, 0.423]]. With τ = 1 the rows are sharper ([0.405, 0.189, 0.405] for node 1); with τ = 100 they are almost uniform ([0.334, 0.332, 0.334]).</div></div>
+<div class="step"><div class="i">3</div><div>Aggregation Σ<sub>j</sub>α<sub>ij</sub>x<sub>j</sub> at τ = 2: [[0.745, 0.627], [0.627, 0.745], [0.711, 0.711]]. Then W<sub>with</sub>(·) + W<sub>without</sub>x<sub>i</sub>, BN, SELU.</div></div>
+<div class="step"><div class="i">4</div><div>Why τ = 100 in HS-GAL: at initialisation the attention is nearly uniform (a mean over nodes), and the layer must learn large score magnitudes before attention becomes selective. It is a strong prior towards averaging.</div></div>
+</div>
+
+<h3>Graph pooling</h3>
+<p>After attention, a graph pooling layer keeps the most useful nodes: a score s<sub>i</sub> = σ(w<sub>p</sub>·dropout(x<sub>i</sub>)) per node, keep the top ⌊kN⌋ nodes (at least
+one), and multiply each kept node by its score so the gradient reaches w<sub>p</sub>. Ratios in the code: 0.5 for the spectral graph, 0.7 for the temporal graph,
+0.5 inside the HS-GAL branches.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · graphs from feature maps">
+  <div class="qitem" data-answer="1">
+    <div class="qq">F has shape (B, 64, 23, 29). What does torch.max(torch.abs(F), dim=3) produce, and which nodes are these?</div>
+    <div class="opts"><div class="opt">(B, 64, 29): temporal nodes</div><div class="opt">(B, 64, 23), transposed to (B, 23, 64): 23 spectral nodes, each the max over time of a frequency row</div><div class="opt">(B, 23, 29)</div><div class="opt">(B, 64): one node</div></div>
+    <div class="expl"><b>Answer.</b> dim = 3 is time (29); reducing it leaves one 64-d vector per frequency row. Reducing dim = 2 (frequency) gives the 29 temporal nodes.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">After GAT on the 29 temporal nodes and pooling with ratio 0.7, how many remain?</div>
+    <div class="opts"><div class="opt">21</div><div class="opt">29</div><div class="opt">8</div><div class="opt">20 (⌊0.7 × 29⌋ = ⌊20.3⌋)</div></div>
+    <div class="expl"><b>Answer: 20.</b> The code keeps int(k·N) nodes. Spectral: ⌊0.5 × 23⌋ = 11.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why is AASIST's pair score symmetric, unlike a transformer's q·k?</div>
+    <div class="opts"><div class="opt">It is computed from x<sub>i</sub> ⊙ x<sub>j</sub>, which is the same for (i, j) and (j, i); a transformer uses different projections for queries and keys</div><div class="opt">Because of the temperature</div><div class="opt">Because the graph is directed</div><div class="opt">It is not symmetric</div></div>
+    <div class="expl"><b>Answer.</b> The element-wise product commutes. The softmax normalises rows separately, so α<sub>ij</sub> ≠ α<sub>ji</sub> in general even though e<sub>ij</sub> = e<sub>ji</sub>.</div>
+  </div>
+</div>
+
+<h2>17.3 · HS-GAL, the stack node and the max graph operation</h2>
+
+<p>The <b>heterogeneous stacking graph attention layer</b> joins the two pooled graphs into one graph G<sub>st</sub> with N<sub>t</sub> + N<sub>s</sub> nodes and connects
+every node to every other, across types. Because spectral and temporal nodes live in different latent spaces, each type is first projected by its own
+linear layer to a common dimension, and attention uses <b>three</b> projection vectors: one for spectral–spectral edges, one for temporal–temporal edges,
+and one shared by the cross edges in both directions.</p>
+
+<p>The <b>stack node</b> (called <code>master</code> in the code; a learnable (1, 1, 64) vector at the start) is connected to all nodes by edges pointing
+into it: it attends over all nodes and is updated, but no node attends to it. It accumulates spectro-temporal information like a class token that
+only listens. When HS-GALs are stacked, the stack node is passed from one to the next.</p>
+
+<pre><code class="nohl">branch k (k = 1, 2), from the pooled graphs  T (B, 20, 64), S (B, 11, 64), stack_k (B, 1, 64):
+  HS-GAL (64 -> 32, tau 100) on 20 + 11 nodes (+ stack)   T (B, 20, 32), S (B, 11, 32), stack (B, 1, 32)
+  graph pooling 0.5 on each type                          T (B, 10, 32), S (B, 5, 32)
+  HS-GAL (32 -> 32, tau 100), added residually            T (B, 10, 32), S (B, 5, 32), stack (B, 1, 32)
+max graph operation:  T = max(T_1, T_2), S = max(S_1, S_2), stack = max(stack_1, stack_2)   (element-wise)
+readout: [max_nodes |T|, mean_nodes T, max_nodes |S|, mean_nodes S, stack]   5 x (B, 32) -> (B, 160)
+dropout 0.5, Linear(160, 2)                               (B, 2)</code></pre>
+
+<p>The <b>max graph operation</b> (MGO) runs two branches with identical structure and different parameters and keeps the element-wise maximum. The
+paper's motivation: different branches can specialise in different artifacts, and the maximum keeps whichever responds; it echoes LCNN's max-feature-map
+(Chapter 11). The readout uses max and mean over nodes for each type plus the stack node.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>AASIST, ASVspoof 2019 LA eval</th><th class="num">params</th><th class="num">min t-DCF</th><th class="num">EER (%)</th></tr></thead>
+<tbody>
+<tr><td>AASIST, mean of 3 seeds (best seed)</td><td class="num">297K</td><td class="num">0.0347 (0.0275)</td><td class="num">1.13 (0.83)</td></tr>
+<tr><td>AASIST-L, best seed</td><td class="num">85K</td><td class="num">0.0309</td><td class="num">0.99</td></tr>
+<tr><td>RawGAT-ST (predecessor), mean (best)</td><td class="num">—</td><td class="num">0.0443 (0.0333)</td><td class="num">1.39 (1.19)</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Jung et al. 2022, Tables 1 and 2. The hardest evaluation attacks for AASIST were A18 (3.40% EER) and A17 (1.52%). The paper stresses that results vary with the
+random seed: the RawGAT-ST baseline ranged from 1.19% to 2.06% EER across seeds. On 2021 LA, AASIST trained on 2019 data reaches 5.59% EER (as reported in the
+TCM paper's comparison table): channels matter.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · HS-GAL and MGO">
+  <div class="qitem" data-answer="2">
+    <div class="qq">How many nodes take part in the first HS-GAL of a branch (including the stack node), and how many attention projection vectors are there for node-to-node edges?</div>
+    <div class="opts"><div class="opt">31 nodes, 1 vector</div><div class="opt">52 nodes, 3 vectors</div><div class="opt">32 nodes (20 + 11 + 1), 3 vectors (S–S, T–T, cross)</div><div class="opt">32 nodes, 4 vectors</div></div>
+    <div class="expl"><b>Answer.</b> 20 temporal + 11 spectral + the stack node. The stack node's own update uses a separate attention (its own projection), but the node-to-node attention uses three vectors, one shared by both cross directions.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">What does the readout vector of dimension 160 consist of?</div>
+    <div class="opts"><div class="opt">Max and mean over temporal nodes, max and mean over spectral nodes, and the stack node: 5 × 32</div><div class="opt">The 5 spectral nodes concatenated</div><div class="opt">The 10 temporal nodes × 16</div><div class="opt">A flattened (B, 32, 5) map</div></div>
+    <div class="expl"><b>Answer.</b> Five 32-d summaries. (The code takes max of |T| and |S|.)</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why does the stack node only receive information and never send it?</div>
+    <div class="opts"><div class="opt">To save computation</div><div class="opt">Because it has no features</div><div class="opt">Because the graph is too large</div><div class="opt">So that it accumulates a summary of both node types without injecting a global signal back into them, preserving the information each sub-graph carries; the paper compares it to a one-directional class token</div></div>
+    <div class="expl"><b>Answer.</b> That is the paper's stated design. A bidirectional token would let one global vector mix into every node; one-way edges keep the sub-graphs' nodes as they are.</div>
+  </div>
+</div>
+
+<h2>17.4 · SSL-AASIST: the same backend behind XLS-R</h2>
+
+<p>Tak et al. (2022) replaced the sinc encoder with XLS-R 300M, fine-tuned end to end. The released <code>model.py</code> adapts the rest as follows (B is the
+batch; T = 201 frames for 64,600 samples):</p>
+
+<pre><code class="nohl">waveform                                    (B, 64600)
+XLS-R 300M, final output (fairseq features_only)   (B, 201, 1024)
+Linear(1024 -> 128)                         (B, 201, 128)
+transpose, unsqueeze: an image of 128 "feature rows" x 201 frames   (B, 1, 128, 201)
+max_pool2d(3, 3), BN2d(1), SELU             (B, 1, 42, 67)
+6 residual blocks, NO max-pooling, 1 -> 32 -> 32 -> 64 -> 64 -> 64 -> 64   (B, 64, 42, 67), then BN, SELU
+attention weights: 1x1 conv 64 -> 128 -> 64 (SELU, BN)   w (B, 64, 42, 67)
+spectral nodes: softmax(w) over time, weighted sum over time    (B, 64, 42) -> (B, 42, 64) + pos_S (1, 42, 64)
+temporal nodes: softmax(w) over freq, weighted sum over freq    (B, 64, 67) -> (B, 67, 64)
+GAT-S + pool 0.5: (B, 21, 64)      GAT-T + pool 0.5: (B, 33, 64)       (pool ratios hard-coded [0.5, 0.5, 0.5, 0.5])
+two HS-GAL branches, pool 0.5: T (B, 16, 32), S (B, 10, 32), stack (B, 1, 32); MGO; readout (B, 160); Linear(160, 2)</code></pre>
+
+<p>The "frequency" axis of the SSL version is not frequency: it is the 128 projected features, pooled to 42. Treating it as an image axis still works,
+because the residual blocks' (2, 3) kernels mix neighbouring features and the graph treats each pooled feature group as a node, but the physical
+interpretation of "spectral nodes" is lost. Training: Adam, learning rate 10<sup>−6</sup>, weight decay 10<sup>−4</sup>, batch 14, weighted cross-entropy [0.1, 0.9],
+RawBoost (series LnL + ISD for LA, stationary noise for DF; Chapter 22). The released model reports <b>0.82% EER (min t-DCF 0.2066) on 2021 LA</b> and
+<b>2.85% EER on 2021 DF</b>; In-the-Wild results for XLSR-AASIST are reported by later papers around 10.46% (as cited in the XLSR-Mamba paper).</p>
+
+<div class="quiz" data-title="Checkpoint 3 · SSL-AASIST">
+  <div class="qitem" data-answer="1">
+    <div class="qq">In SSL-AASIST, why is pos_S shaped (1, 42, 64)?</div>
+    <div class="opts"><div class="opt">42 is the number of frames</div><div class="opt">The 128 projected features, max-pooled by 3, leave 42 rows; each of the 42 spectral-like nodes gets a learned 64-d position vector</div><div class="opt">42 = 128/3 rounded up</div><div class="opt">It is arbitrary</div></div>
+    <div class="expl"><b>Answer.</b> ⌊128/3⌋ = 42. The time axis (201 → 67) is unaffected, so pos_S does not constrain the input length.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">Original AASIST extracts nodes with a max over an axis; SSL-AASIST uses softmax-weighted sums. What does the change allow?</div>
+    <div class="opts"><div class="opt">Nothing; they are equivalent</div><div class="opt">Fewer nodes</div><div class="opt">Each node can summarise its row or column with learned, input-dependent weights rather than picking one extreme value, so information from several positions contributes and gradients reach all of them</div><div class="opt">Removing the residual blocks</div></div>
+    <div class="expl"><b>Answer.</b> Max passes gradient to one position only; attention pooling distributes it. It is the same move as from max pooling to attentive pooling (Chapter 18).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">SSL-AASIST improves 2021 LA EER from AASIST's 5.59% to 0.82%. Which component is responsible for most of that gain?</div>
+    <div class="opts"><div class="opt">The pre-trained XLS-R front end (with RawBoost augmentation), since the backend structure is nearly unchanged</div><div class="opt">The softmax node extraction</div><div class="opt">The 10<sup>−6</sup> learning rate</div><div class="opt">Dropping the max-pool in the residual blocks</div></div>
+    <div class="expl"><b>Answer.</b> The backend is nearly identical; what changed is the input representation (and augmentation). The paper's own ablations separate the contributions of the SSL front end and RawBoost.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Sinc encoder → F <span class="shp">(<b data-axis="batch">B</b>, 64, <b data-axis="headdim">M</b>, <b data-axis="time">T</b>)</span> = (B, 64, 23, 29); spectral nodes = max over time (23), temporal nodes = max over frequency (29).</li>
+<li>GAT: e<sub>ij</sub> = w<sup>T</sup>tanh(W(x<sub>i</sub> ⊙ x<sub>j</sub>))/τ, softmax, W<sub>with</sub>·agg + W<sub>without</sub>·x<sub>i</sub>, BN, SELU. Graph pooling keeps top ⌊kN⌋ scored nodes.</li>
+<li>HS-GAL: one heterogeneous graph, three attention vectors, a listen-only stack node. MGO: two branches, element-wise max. Readout 5 × 32 = 160 → 2.</li>
+<li>SSL-AASIST: XLS-R → Linear(1024, 128) → image (B, 1, 128, 201) → (B, 64, 42, 67) → attention-pooled nodes → same graph back end. 0.82% (2021 LA), 2.85% (2021 DF).</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">17.1</span><span class="ti">A graph attention layer in numpy</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement AASIST's GAT layer (without BN) for input (B, N, D): pairwise products, W<sub>att</sub>, tanh, w, temperature, softmax over the last node axis,
+W<sub>with</sub>, W<sub>without</sub>, SELU. Reproduce the worked example, then check the output shape for (2, 23, 64) → (2, 23, 64).</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Pairwise products via broadcasting: <code>x[:, :, None, :] * x[:, None, :, :]</code> → (B, N, N, D). Scores <code>np.tanh(P @ W_att) @ w / tau</code> → (B, N, N). The worked
+example's softmax rows at τ = 2 are [0.373, 0.255, 0.373], etc.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">17.2</span><span class="ti">Trace the shapes yourself</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Recompute the AASIST shape trace for a 4-second crop of 64,000 samples instead of 64,600. Which shapes change, and does anything break?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Sinc: 63,872; pool: (23, 21,290) unchanged in frequency; time 21,290 → 7,096 → 2,365 → 788 → 262 → 87 → 29. Same 29 columns (the floors absorb the difference). Nothing
+in the graph depends on the time length except the number of temporal nodes, so other crop lengths also work, with ⌊0.7·T⌋ temporal nodes kept.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">17.3</span><span class="ti">Temperature ablation</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Train AASIST (or AASIST-L, faster) with HS-GAL temperature 100, 10 and 1, other settings fixed, three seeds each. Predict the effect on dev EER and on the entropy
+of the HS-GAL attention rows at the end of training.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Attention entropy falls as τ decreases. EER differences are likely within seed variance (the paper documents ±0.4% between seeds for its baseline); report means and spreads,
+not single runs. This is a good exercise in not over-reading a single number.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">17.4</span><span class="ti">Count AASIST's parameters</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Instantiate the released model with its config and count trainable parameters by module (encoder, GAT-S/T, HS-GALs, pools, output). Explain why the total is about 297K
+even though the first layer has 70 × 129 weights.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The sinc filters are a buffer, not parameters, so they contribute nothing. The residual encoder holds most parameters (tens of thousands per 64-channel block); the graph
+layers are small (32–64-d). <code>sum(p.numel() for p in model.parameters() if p.requires_grad)</code> should be close to the paper's 297K.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">17.5</span><span class="ti">Graph attention versus self-attention</span><span class="lvl">exploration</span></div>
+<div class="eb"><p>Replace the HS-GAL pair score w<sup>T</sup>tanh(W(x<sub>i</sub> ⊙ x<sub>j</sub>)) with a scaled dot product (W<sub>q</sub>x<sub>i</sub>)·(W<sub>k</sub>x<sub>j</sub>)/√d, keeping everything else. What changes
+in parameter count and symmetry, and what do you expect for EER?</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Two D×D matrices replace W<sub>att</sub> and w; scores become asymmetric. With such small node dimensions, differences are usually small. The broader point: AASIST's gains come
+largely from its structure (two node types, stack node, MGO), not from the specific scoring function.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>J.-w. Jung et al., "AASIST: audio anti-spoofing using integrated spectro-temporal graph attention networks", ICASSP 2022, <a href="https://arxiv.org/abs/2110.01200">arXiv:2110.01200</a>; code: <a href="https://github.com/clovaai/aasist">github.com/clovaai/aasist</a> (models/AASIST.py, config/AASIST.conf).</li>
+<li>H. Tak et al., "End-to-end spectro-temporal graph attention networks for speaker verification anti-spoofing and speech deepfake detection" (RawGAT-ST), ASVspoof 2021 workshop.</li>
+<li>H. Tak et al., "Automatic speaker verification spoofing and deepfake detection using wav2vec 2.0 and data augmentation", Odyssey 2022, <a href="https://arxiv.org/abs/2202.12233">arXiv:2202.12233</a>; code: <a href="https://github.com/TakHemlata/SSL_Anti-spoofing">github.com/TakHemlata/SSL_Anti-spoofing</a>.</li>
+<li>P. Veličković et al., "Graph attention networks", ICLR 2018 · J. Lee, I. Lee and J. Kang, "Self-attention graph pooling", ICML 2019.</li>
+<li>Reference code: <code>vdd/models.py</code> (aasist_trace, conv_out_len) · tests: <code>tests/test_vdd.py</code> (test_ch17_aasist_trace).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("17");</script>
+</body>
+</html>

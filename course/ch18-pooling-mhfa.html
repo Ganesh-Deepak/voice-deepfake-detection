@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 18 — Pooling Backends: Statistics, Attentive, MHFA</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>18 · Pooling Backends: Statistics, Attentive, MHFA</h1>
+<p class="lead">Every detector ends by collapsing a variable-length frame sequence into one vector. How it collapses decides what
+evidence survives: a mean forgets that a single 40 ms glitch is suspicious, a max keeps only the single strongest frame, attention lets the
+model decide. This chapter builds the family from the simplest pooling to multi-head factorized attentive pooling (MHFA), a light backend
+that reads every layer of a frozen or lightly fine-tuned SSL encoder with separate layer weightings for "where to look" and "what to collect".
+It is the backend of choice in several recent anti-spoofing systems from the Brno group, and a strong baseline whenever full fine-tuning is
+too expensive.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch12-transformer.html">Ch&nbsp;12</a> &mdash; queries, keys, values, softmax<br><a href="ch16-ssl-frontend.html">Ch&nbsp;16</a> &mdash; layer weighting, hidden-state stacks<div class="sep"></div><span class="k">Leads to</span><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; gated attention pooling in XLSR-MamBo<br><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; partial-spoof localisation from attention maps<div class="sep"></div><span class="k">Why this chapter</span>Pooling is the last place evidence can be lost. MHFA also shows the cheapest strong way to use a 300M encoder.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">Mean pooling and statistics pooling (mean and standard deviation over time) turn
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> into (B, D) or (B, 2D) and weight every frame
+equally. Attentive statistics pooling learns a score per frame, e<sub>t</sub> = vᵀtanh(Wx<sub>t</sub>), softmaxes it over time and computes a
+weighted mean and standard deviation, so informative frames count more. Multi-head attentive pooling uses H learned queries, each producing
+its own distribution over frames. MHFA (Peng et al. 2022) adds factorisation: keys and values come from <b>different learned weighted sums of
+all SSL layers</b>, K = (Σ<sub>l</sub> w<sup>k</sup><sub>l</sub>Z<sub>l</sub>)S<sup>k</sup> and V = (Σ<sub>l</sub> w<sup>v</sup><sub>l</sub>Z<sub>l</sub>)S<sup>v</sup> with compressions S of shape (F, D), attention
+A = softmax<sub>T</sub>(KQ) with Q (D, H), and pooled vectors c<sub>h</sub> = Σ<sub>t</sub>A<sub>t,h</sub>V<sub>t</sub> concatenated to (B, H·D). With D = 128 and H = 64 on a
+1024-wide encoder the backend is about 2.4M parameters, under 1% of the encoder. CA-MHFA adds local context by giving each head a small group
+of queries that look at neighbouring frames.</p>
+</div>
+
+<h2>18.1 · Mean, statistics and max pooling</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>pooling</th><th>formula over t = 1…T</th><th>output</th><th>keeps</th><th>loses</th></tr></thead>
+<tbody>
+<tr><td>mean</td><td>μ = (1/T) Σ x<sub>t</sub></td><td>(B, D)</td><td>typical frame</td><td>rare events, variability</td></tr>
+<tr><td>statistics (x-vector)</td><td>[μ, σ], σ = √((1/T)Σ x<sub>t</sub>² − μ²)</td><td>(B, 2D)</td><td>average and spread per channel</td><td>which frames, when</td></tr>
+<tr><td>max</td><td>max<sub>t</sub> x<sub>t</sub> per channel</td><td>(B, D)</td><td>the strongest response</td><td>everything else; gradient flows to one frame per channel</td></tr>
+<tr><td>class token</td><td>x<sub>CLS</sub> after attention layers</td><td>(B, D)</td><td>whatever attention routes to it</td><td>(learned)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>For detection, the failure mode of mean pooling is concrete. If one frame in 201 carries a strong artifact, its share in the mean is 0.5%,
+easily swamped by natural variation in the other 200. Max pooling would keep it, but it also keeps the single most extreme frame of any
+bona fide clip, so it is noisy. Attention is the learned compromise.</p>
+
+<h2>18.2 · Attentive statistics pooling</h2>
+
+<div class="mathblock">
+e<sub>t</sub> = vᵀ tanh(W x<sub>t</sub> + b),&nbsp;&nbsp; α<sub>t</sub> = <span class="frac"><span class="n">exp(e<sub>t</sub>)</span><span class="d"><span class="op">Σ</span><sub>τ</sub> exp(e<sub>τ</sub>)</span></span>,&nbsp;&nbsp; μ̃ = <span class="op">Σ</span><sub>t</sub> α<sub>t</sub>x<sub>t</sub>,&nbsp;&nbsp; σ̃ = √( <span class="op">Σ</span><sub>t</sub> α<sub>t</sub> x<sub>t</sub>⊙x<sub>t</sub> − μ̃⊙μ̃ )
+<span class="lbl">Okabe et al. 2018. W (D, D′), v (D′,): one scalar score per frame; output [μ̃, σ̃] of shape (B, 2D)</span>
+</div>
+
+<pre><code>def attentive_stats_pool(x, W, v):                  # x (B, T, D)              vdd/models.py
+    e = np.tanh(x @ W) @ v                           # (B, T, D') @ (D',) -> (B, T)   one score per frame
+    a = softmax(e, axis=1)[..., None]                # (B, T, 1)  sums to 1 over time
+    mu = (a * x).sum(1)                              # (B, D)
+    sd = np.sqrt(np.maximum((a * x * x).sum(1) - mu**2, 1e-9))   # (B, D)
+    return np.concatenate([mu, sd], axis=1)          # (B, 2D)</code></pre>
+
+<p>The weights α are a probability distribution over frames; plotting them shows where the model looks. With SSL features that is often a
+useful diagnostic: if most weight lands in leading silence, the model has found the shortcut of Chapter 9.</p>
+
+<h3>Gated attention pooling</h3>
+<p>XLSR-MamBo's paper says its frame features are aggregated by "gated attention pooling" without printing the equation. The standard gated
+form (Ilse, Tomczak and Welling 2018) multiplies a tanh branch by a sigmoid gate before scoring:</p>
+<div class="mathblock">
+e<sub>t</sub> = wᵀ( tanh(V x<sub>t</sub>) ⊙ σ(U x<sub>t</sub>) ),&nbsp;&nbsp; α = softmax<sub>t</sub>(e),&nbsp;&nbsp; z = <span class="op">Σ</span><sub>t</sub> α<sub>t</sub>x<sub>t</sub>
+<span class="lbl">the gate lets the score be near zero for frames where tanh alone would saturate; check the released MamBo code for its exact variant</span>
+</div>
+
+<h2>18.3 · Multi-head attentive pooling</h2>
+
+<p>One distribution over frames is one "view". With H learned query vectors q<sub>h</sub>, each head gets its own distribution: scores KQ of shape
+(B, T, H), softmax over T per head, and H weighted means of the values, concatenated. Different heads can lock onto different phenomena, for
+example vowels, fricatives, pauses, so the utterance vector describes several aspects of the clip. Unlike the self-attention of Chapter 12, the
+queries are <b>parameters</b>, not functions of the input: they are fixed "questions" asked of every utterance.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · pooling">
+  <div class="qitem" data-answer="2">
+    <div class="qq">Attentive statistics pooling on (B, 201, 144). Output shape and number of attention scores per clip?</div>
+    <div class="opts"><div class="opt">(B, 144); 144</div><div class="opt">(B, 201); 201</div><div class="opt">(B, 288); 201 (one per frame)</div><div class="opt">(B, 288); 144</div></div>
+    <div class="expl"><b>Answer.</b> Weighted mean and weighted standard deviation, each 144-d, from one score per frame.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A clip has one 40 ms artifact (two 20 ms frames) in 201 frames. With mean pooling, what share of the pooled vector comes from those frames?</div>
+    <div class="opts"><div class="opt">About 1% (2/201)</div><div class="opt">50%</div><div class="opt">100%</div><div class="opt">It depends on the attention weights</div></div>
+    <div class="expl"><b>Answer.</b> Equal weights: 2/201 = 1.0%. Attention could put most of its weight there; max pooling would keep the strongest channels of those frames entirely.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">How do the queries of multi-head attentive pooling differ from those of self-attention?</div>
+    <div class="opts"><div class="opt">They are larger</div><div class="opt">They are computed from the frame features</div><div class="opt">There is only one</div><div class="opt">They are learned parameters independent of the input, shared by all utterances</div></div>
+    <div class="expl"><b>Answer.</b> Pooling queries are input-agnostic (Q is a weight matrix); the keys depend on the input. Self-attention computes Q = XW<sub>Q</sub> per frame.</div>
+  </div>
+</div>
+
+<h2>18.4 · MHFA: factorised keys and values over all layers</h2>
+
+<p>MHFA was designed for speaker verification on WavLM, from one observation: lower SSL layers carry more speaker information, upper layers more
+phonetic information, and a good speaker embedding should <i>condition</i> on phonetic content (pool speaker evidence separately per kind of sound)
+without <i>being</i> phonetic. So keys (which decide where each head looks) and values (what each head collects) are built from different layer
+mixtures. For deepfake detection the same structure lets the model use phonetic context to decide where to look and lower-level acoustic detail to
+decide what is suspicious.</p>
+
+<div class="mathblock">
+K = ( <span class="op">Σ</span><sub>l=0</sub><sup>L</sup> w<sup>k</sup><sub>l</sub> Z<sub>l</sub> ) S<sup>k</sup>,&nbsp;&nbsp;&nbsp; V = ( <span class="op">Σ</span><sub>l=0</sub><sup>L</sup> w<sup>v</sup><sub>l</sub> Z<sub>l</sub> ) S<sup>v</sup>,&nbsp;&nbsp;&nbsp; A = softmax<sub>T</sub>( K Q ),&nbsp;&nbsp;&nbsp; c<sub>h</sub> = <span class="op">Σ</span><sub>t</sub> A<sub>t,h</sub> V<sub>t</sub>,&nbsp;&nbsp; c = [c<sub>1</sub>, …, c<sub>H</sub>]
+<span class="lbl">Z<sub>l</sub> (T, F) layer outputs; w<sup>k</sup>, w<sup>v</sup> two separate normalised layer-weight vectors; S<sup>k</sup>, S<sup>v</sup> (F, D); Q (D, H) learned queries; c (H·D,) → linear → embedding</span>
+</div>
+
+<pre><code>def mhfa(hidden, wk, wv, Sk, Sv, Q):                 # hidden (L, B, T, F)          vdd/models.py
+    ak, av = softmax(wk), softmax(wv)                # (L,) two different layer mixtures
+    K = np.einsum("l,lbtf->btf", ak, hidden) @ Sk    # (B, T, F) @ (F, D) -> (B, T, D)   where to look
+    V = np.einsum("l,lbtf->btf", av, hidden) @ Sv    # (B, T, D)                          what to collect
+    A = softmax(K @ Q, axis=1)                       # (B, T, D) @ (D, H) -> (B, T, H), each head sums to 1 over T
+    C = np.einsum("bth,btd->bhd", A, V)              # (B, H, D)  one pooled vector per head
+    return C.reshape(B, -1), A                       # (B, H*D)</code></pre>
+
+<div class="example">
+<span class="t">Worked example: shapes and parameters for XLS-R 300M, H = 64, D = 128, 256-d output</span>
+<div class="step"><div class="i">1</div><div>Hidden states (25, B, 201, 1024) → two weighted sums (B, 201, 1024) each → K, V (B, 201, 128).</div></div>
+<div class="step"><div class="i">2</div><div>Attention K @ Q: (B, 201, 128) @ (128, 64) → (B, 201, 64); softmax over the 201 frames per head (<code>test_ch18_mhfa</code> checks each column sums to 1).</div></div>
+<div class="step"><div class="i">3</div><div>Pooled (B, 64, 128) → flattened (B, 8192) → Linear(8192, 256) → embedding, then a classifier (or, for detection, a 2-way output).</div></div>
+<div class="step"><div class="i">4</div><div>Parameters: S<sup>k</sup>, S<sup>v</sup> 2 × 1024 × 128 = 262,144; Q 128 × 64 = 8,192; layer weights 2 × 25; output Linear 8192 × 256 + 256 = 2,097,408. Total <b>2,367,794</b>, 0.75% of the 315M encoder. On a 768-wide Base model the same configuration is 2,302,234; the MHFA paper reports a 2.2M back end for 64 heads on WavLM Base+.</div></div>
+</div>
+
+<p>Training recipe in the original paper (speaker verification): the conv encoder frozen; the transformer fine-tuned with layer-wise learning-rate
+decay and an L2 pull towards the pre-trained weights (Chapter 16); back-end learning rate 10<sup>−3</sup>; AAM-softmax (margin 0.2, scale 30). Two ablations
+are directly relevant to detection: forcing w<sup>k</sup> and w<sup>v</sup> to be similar, or sharing S<sup>k</sup> = S<sup>v</sup>, made results worse, so the factorisation is doing
+real work; and performance improved from 8 to 64 heads, with diminishing returns beyond.</p>
+
+<div class="box sota">
+<span class="t">MHFA in anti-spoofing (status, late 2026)</span>
+<p style="margin-bottom:0">The Brno University of Technology group has used MHFA back ends on SSL encoders for spoofing and deepfake detection,
+for example in their WildSpoof challenge systems (paired with a feature-domain augmentation for unseen generators) and in environmental-sound
+deepfake detection, and CA-MHFA (2024) reports deepfake-detection results on ASVspoof 2019 LA with frozen encoders alongside speaker and emotion
+tasks. Compared with Conformer- or Mamba-based back ends, MHFA's appeal is cost: it reads all layers, has no sequential depth of its own, and works
+well with frozen or lightly tuned encoders.</p>
+</div>
+
+<h3>CA-MHFA: adding local context</h3>
+<p>MHFA's attention scores each frame independently. CA-MHFA (Peng et al. 2024) gives each head a <b>group</b> of L query vectors that score the
+current frame together with its R = ⌊(L − 1)/2⌋ neighbours on each side, implemented as a convolution over the key sequence with kernels of shape
+(L, D); keys and values are shared across groups for efficiency. The attention weight of a frame then depends on its local context, which helps
+with events that span several frames.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · MHFA">
+  <div class="qitem" data-answer="1">
+    <div class="qq">In MHFA, what is the shape of A and over which axis is it normalised?</div>
+    <div class="opts"><div class="opt">(B, H, H), over heads</div><div class="opt">(B, T, H), over T: each head is a distribution over frames</div><div class="opt">(B, T, T), over keys</div><div class="opt">(B, H), over heads</div></div>
+    <div class="expl"><b>Answer.</b> One distribution over the T frames per head. There is no T × T matrix: queries are H learned vectors, not one per frame.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why use two different layer-weight vectors for keys and values instead of one?</div>
+    <div class="opts"><div class="opt">To double the parameters</div><div class="opt">Because keys and values have different dimensions</div><div class="opt">It is required by the softmax</div><div class="opt">So where-to-look can be driven by one depth (e.g. phonetic, higher layers) and what-to-collect by another (e.g. acoustic, lower layers); the paper's ablation shows tying them hurts</div></div>
+    <div class="expl"><b>Answer.</b> That is the "factorised" in the name. Both have the same dimension D after compression; the softmax does not require it.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">MHFA is attached to a frozen XLS-R 1B (49 hidden states, F = 1280). With D = 128, H = 64, 256-d output, how many parameters does it have?</div>
+    <div class="opts"><div class="opt">2·1280·128 + 128·64 + 2·49 + (8192·256 + 256) = 2,433,378</div><div class="opt">2,367,794</div><div class="opt">8,192</div><div class="opt">Over 300M</div></div>
+    <div class="expl"><b>Answer.</b> 327,680 + 8,192 + 98 + 2,097,408 = 2,433,378. Only the compressions and layer weights depend on the encoder; the back end stays about 2.4M parameters whatever the encoder size.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Pooling maps <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> → (B, ·). Mean and statistics weigh frames equally; max keeps one; attention learns the weights.</li>
+<li>Attentive statistics pooling: one score per frame, weighted mean and std, (B, 2D). Multi-head: H learned queries, H distributions over T.</li>
+<li>MHFA: separate layer mixtures for keys and values over <span class="shp">(<b data-axis="vocab">L</b>, <b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">F</b>)</span>, compress F → D, A = softmax<sub>T</sub>(KQ) (B, T, H), pooled (B, H·D). About 2.4M parameters at H = 64.</li>
+<li>Attention maps are diagnostics: check they are not sitting on silence.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">18.1</span><span class="ti">Implement MHFA in PyTorch</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Write an <code>nn.Module</code> for MHFA (layer logits, S<sup>k</sup>, S<sup>v</sup>, Q, output Linear, 2-way head) and check its forward pass matches
+<code>vdd.models.mhfa</code> on the same random weights. Count its parameters for XLS-R 300M.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>2,367,794 parameters for the embedding part, plus 514 for a Linear(256, 2) head. Compare A, C and the output to the numpy reference to 10<sup>−6</sup>.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">18.2</span><span class="ti">Frozen encoder: mean pooling versus MHFA</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>With XLS-R 300M frozen, train (a) last layer + mean pooling + linear, (b) layer-weighted sum + attentive statistics pooling, (c) MHFA with H = 32, on 2019 LA.
+Predict the ranking of 2021 DF EERs, then measure.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>(c) &lt; (b) &lt; (a) is the usual order with a frozen encoder: using all layers matters most, attention second. With full fine-tuning the gaps shrink, because the
+encoder can move useful information to its last layer.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">18.3</span><span class="ti">Read the heads</span><span class="lvl">exploration</span></div>
+<div class="eb"><p>For a trained MHFA detector, plot A for a few bona fide and spoofed clips (T × H heat maps) over the waveform, and compute for each head the average attention
+mass on silent frames (energy-based VAD). Are there "silence heads"?</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Typically some heads concentrate on speech onsets, some on voiced regions, and sometimes one on silence. A silence head that carries strong class information is a red flag
+for the shortcut of Chapter 9; retrain with trimmed or padded-by-repetition data and compare.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">18.4</span><span class="ti">Attentive statistics by hand</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Three frames, D = 1: x = [1, 2, 6], scores e = [0, 0, ln 2]. Compute α, μ̃ and σ̃, and compare with plain statistics pooling.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>α = [1, 1, 2]/4 = [0.25, 0.25, 0.5]. μ̃ = 0.25 + 0.5 + 3 = 3.75; Σαx² = 0.25 + 1 + 18 = 19.25; σ̃ = √(19.25 − 14.0625) = 2.278. Plain: μ = 3, σ = √(41/3 − 9) = 2.160.
+The weighting pulls the mean towards the emphasised frame.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>J. Peng et al., "An attention-based backend allowing efficient fine-tuning of transformer models for speaker verification", SLT 2022, <a href="https://arxiv.org/abs/2210.01273">arXiv:2210.01273</a> (MHFA, equations (2)–(3)).</li>
+<li>J. Peng et al., "CA-MHFA: a context-aware multi-head factorized attentive pooling for SSL-based speaker verification", <a href="https://arxiv.org/abs/2409.15234">arXiv:2409.15234</a> (includes frozen-encoder deepfake-detection results on ASVspoof 2019 LA).</li>
+<li>K. Okabe, T. Koshinaka and K. Shinoda, "Attentive statistics pooling for deep speaker embedding", Interspeech 2018.</li>
+<li>D. Snyder et al., "X-vectors: robust DNN embeddings for speaker recognition", ICASSP 2018 (statistics pooling).</li>
+<li>M. Ilse, J. Tomczak and M. Welling, "Attention-based deep multiple instance learning", ICML 2018 (gated attention).</li>
+<li>Brno University of Technology, "BUT systems for WildSpoof Challenge: SASV in the wild", <a href="https://arxiv.org/abs/2512.12851">arXiv:2512.12851</a> (MHFA back ends for spoofing).</li>
+<li>Reference code: <code>vdd/models.py</code> (attentive_stats_pool, mhfa) · tests: <code>tests/test_vdd.py</code> (test_ch18_mhfa).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("18");</script>
+</body>
+</html>

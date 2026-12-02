@@ -283,6 +283,18 @@ def test_ch17_aasist_trace():
     assert t["readout [Tmax,Tavg,Smax,Savg,master]"] == ("B", 160)
 
 
+def test_ch17_gat_and_ssl_aasist():
+    x = np.array([[1., 0], [0, 1], [1, 1]]); w = np.array([1., 1])
+    S = np.array([[w @ np.tanh(x[i] * x[j]) for j in range(3)] for i in range(3)])
+    A = softmax(S / 2, axis=1)
+    assert np.allclose(A[0], [0.3727, 0.2547, 0.3727], atol=1e-4) and np.allclose((A @ x)[2], [0.7113, 0.7113], atol=1e-4)
+    assert np.allclose(softmax(S / 100, axis=1)[0], [0.3342, 0.3316, 0.3342], atol=1e-4)
+    T = w2v_frames(64600); f, t = 128 // 3, T // 3
+    assert (f, t) == (42, 67)
+    nS, nT = int(f * .5), int(t * .5)
+    assert (nS, nT, int(nT * .5), int(nS * .5)) == (21, 33, 16, 10)
+
+
 def test_ch18_mhfa():
     r = np.random.default_rng(0)
     L, B, T, F, D, H = 25, 2, 201, 1024, 128, 64
@@ -290,6 +302,11 @@ def test_ch18_mhfa():
     c, A = mhfa(hid, r.normal(size=L), r.normal(size=L), r.normal(size=(F, D)) * .03,
                 r.normal(size=(F, D)) * .03, r.normal(size=(D, H)))
     assert c.shape == (B, H * D) and A.shape == (B, T, H) and np.allclose(A.sum(1), 1)
+    cnt = lambda F_, L_: 2 * F_ * 128 + 128 * 64 + 2 * L_ + 8192 * 256 + 256
+    assert cnt(1024, 25) == 2367794 and cnt(768, 13) == 2302234 and cnt(1280, 49) == 2433378
+    x = np.array([[[1.], [2.], [6.]]]); a = softmax(np.array([0, 0, np.log(2)]))
+    mu = (a[:, None] * x[0]).sum(0); sd = np.sqrt((a[:, None] * x[0] ** 2).sum(0) - mu ** 2)
+    assert close(mu[0], 3.75, 1e-9) and close(sd[0], 2.278, 1e-3)
 
 
 def test_ch19_conformer_tcm():
