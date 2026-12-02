@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 12 — Attention and the Transformer Layer</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>12 · Attention and the Transformer Layer</h1>
+<p class="lead">Every SSL encoder in Part III is a stack of transformer layers on top of a conv front end, and most backends
+in Part IV are attention-based or are compared against attention. This chapter builds the transformer layer for audio frames:
+self-attention as a content-addressed weighted average, the multi-head reshape with its exact shapes, the positional schemes
+speech models actually use (convolutional, relative, sinusoidal, none), pre- versus post-normalisation, the feed-forward block,
+and the class token. It finishes with the cost at the sequence lengths detectors see, where attention is cheap: at 201 frames it
+is 3% of a layer's arithmetic.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch10-nn.html">Ch&nbsp;10</a> &mdash; linear layers, LayerNorm, GELU<br><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; convolutions, residual blocks<br><a class="xref" data-course="transformers" data-ch="05" href="/transformers-from-scratch/course/ch05-attention.html">Transformers&nbsp;Ch&nbsp;05</a> &mdash; attention derived at length<div class="sep"></div><span class="k">Leads to</span><a href="ch13-wav2vec2.html">Ch&nbsp;13</a> &mdash; the 24-layer encoder<br><a href="ch19-conformer-tcm.html">Ch&nbsp;19</a> &mdash; attention plus convolution, and TCM<br><a href="ch20-ssm.html">Ch&nbsp;20</a> &mdash; what replaces attention in Mamba<div class="sep"></div><span class="k">Why this chapter</span>You will read "24 layers, 1024 wide, 16 heads, 4096 FFN" a dozen times. This chapter makes every one of those numbers concrete.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">Self-attention replaces each frame by a weighted average of all frames, with weights
+softmax(q·k/√d<sub>h</sub>) computed from the content of the frames themselves: Q = XW<sub>Q</sub>, K = XW<sub>K</sub>, V = XW<sub>V</sub>, output
+softmax(QKᵀ/√d<sub>h</sub>)V. Multi-head attention splits D into H heads of d<sub>h</sub> = D/H with a reshape and transpose,
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> →
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="head">H</b>, <b data-axis="time">T</b>, <b data-axis="feat">d_h</b>)</span>, giving H separate
+(T, T) weight maps. Attention is blind to order, so speech models add position: wav2vec 2.0, HuBERT and XLS-R use a 128-tap grouped
+convolution, WavLM adds a gated relative bias inside the logits, TCM's Conformer adds sinusoidal embeddings, and XLSR-MamBo relies on
+its SSM layers to carry order. A layer is attention plus a 4× wide FFN, each wrapped as x + f(LN(x)) (pre-LN, used by large SSL models)
+or LN(x + f(x)) (post-LN, wav2vec 2.0 Base); at D = 1024 and FFN 4096 that is 12,596,224 parameters per layer. A learnable class token
+prepended to the sequence gives one vector to classify. For T = 201 frames the T² part of attention is about 3% of the layer's
+FLOPs: detectors are dominated by the linear layers, not by the attention matrix.</p>
+</div>
+
+<h2>12.1 · Self-attention from the question it answers</h2>
+
+<p>A frame by itself says little about whether a clip is fake; whether its harmonics, phase and envelope are consistent with the
+frames around it, and with similar frames elsewhere in the utterance, says much more. Self-attention lets each frame gather information
+from every other frame, with the gathering weights chosen by content. For frames x<sub>1</sub>…x<sub>T</sub> (each a D-vector):</p>
+
+<ol>
+<li>Each frame emits a <b>query</b> q<sub>t</sub> = x<sub>t</sub>W<sub>Q</sub> ("what am I looking for"), a <b>key</b> k<sub>t</sub> = x<sub>t</sub>W<sub>K</sub> ("what do I offer")
+and a <b>value</b> v<sub>t</sub> = x<sub>t</sub>W<sub>V</sub> ("what I pass on if chosen").</li>
+<li>Frame t scores every frame s by the dot product q<sub>t</sub>·k<sub>s</sub>, scaled by 1/√d<sub>h</sub>.</li>
+<li>A softmax over s turns the scores into weights that are positive and sum to one.</li>
+<li>The output is the weighted average of the values.</li>
+</ol>
+
+<div class="mathblock">
+Attention(Q, K, V) = softmax( Q Kᵀ / √d<sub>h</sub> ) V,&nbsp;&nbsp;&nbsp; Q, K, V (T, d<sub>h</sub>) → weights (T, T) → output (T, d<sub>h</sub>)
+<span class="lbl">the softmax runs along the LAST axis: each row (one query) sums to 1 over the T keys</span>
+</div>
+
+<p><b>Why √d<sub>h</sub>.</b> If the components of q and k are independent with zero mean and unit variance, q·k is a sum of d<sub>h</sub> such
+products and has variance d<sub>h</sub>. Without scaling, at d<sub>h</sub> = 64 the scores would have standard deviation 8, the softmax would
+put nearly all weight on one key, and its gradient would vanish. Dividing by √d<sub>h</sub> restores unit variance.</p>
+
+<div class="example">
+<span class="t">Worked example: three frames, d<sub>h</sub> = 2</span>
+<p>Take Q = K = V = [[1, 0], [0, 1], [1, 1]] (in a real layer the three are different projections of X).</p>
+<div class="step"><div class="i">1</div><div>QKᵀ/√2 = [[0.707, 0, 0.707], [0, 0.707, 0.707], [0.707, 0.707, 1.414]].</div></div>
+<div class="step"><div class="i">2</div><div>Row-wise softmax: [[0.401, 0.198, 0.401], [0.198, 0.401, 0.401], [0.248, 0.248, 0.504]]. Frame 3, whose key overlaps both others, attends most to itself.</div></div>
+<div class="step"><div class="i">3</div><div>Outputs = weights @ V: [[0.802, 0.599], [0.599, 0.802], [0.752, 0.752]]. Each output is a convex combination of the values: attention mixes, it does not create new directions. Non-linearity comes from the softmax's dependence on content and from the FFN.</div></div>
+</div>
+
+<h2>12.2 · Multi-head attention, every shape</h2>
+
+<p>One softmax gives each frame one set of weights. Multiple heads let a frame attend in several ways at once (to its neighbours, to
+frames with the same pitch, to silence) at no extra parameter cost: split D into H groups of d<sub>h</sub> = D/H.</p>
+
+<pre><code>def mha(x, Wq, Wk, Wv, Wo, H):                 # x (B, T, D)                      vdd/models.py
+    B, T, D = x.shape; dh = D // H
+    def split(z):                              # (B, T, D) -> (B, T, H, dh) -> (B, H, T, dh)
+        return z.reshape(B, T, H, dh).transpose(0, 2, 1, 3)
+    q, k, v = split(x @ Wq), split(x @ Wk), split(x @ Wv)          # each (B, H, T, dh)
+    A = softmax(q @ k.transpose(0, 1, 3, 2) / np.sqrt(dh), axis=-1)  # (B, H, T, T)
+    o = (A @ v).transpose(0, 2, 1, 3).reshape(B, T, D)             # (B, H, T, dh) -> (B, T, H, dh) -> (B, T, D)
+    return o @ Wo, A                                               # (B, T, D), weights (B, H, T, T)</code></pre>
+
+<div class="tw">
+<table>
+<thead><tr><th>tensor</th><th>XLS-R 300M layer (T = 201)</th><th>XLSR-Conformer / TCM (T = 202 incl. CLS)</th></tr></thead>
+<tbody>
+<tr><td>x</td><td>(B, 201, 1024)</td><td>(B, 202, 144)</td></tr>
+<tr><td>H, d<sub>h</sub></td><td>16, 64</td><td>4, 36</td></tr>
+<tr><td>q, k, v after split</td><td>(B, 16, 201, 64)</td><td>(B, 4, 202, 36)</td></tr>
+<tr><td>attention weights</td><td>(B, 16, 201, 201)</td><td>(B, 4, 202, 202) (TCM: (B, 4, 206, 206), Ch 19)</td></tr>
+<tr><td>output</td><td>(B, 201, 1024)</td><td>(B, 202, 144)</td></tr>
+<tr><td>parameters (W<sub>Q</sub>, W<sub>K</sub>, W<sub>V</sub>, W<sub>O</sub>)</td><td>4 × (1024² + 1024) = 4,198,400</td><td>qkv 144 × 432 (no bias) + out 144² + 144 = 83,088</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box gotcha">
+<span class="t">reshape before transpose, never after</span>
+<p style="margin-bottom:0">Splitting heads must be <code>reshape(B, T, H, dh)</code> then <code>transpose(1, 2)</code>. Writing
+<code>reshape(B, H, T, dh)</code> directly gives the right shape and scrambles frames and features together; nothing fails, and the
+model trains worse. The <a class="xref" data-course="transformers" data-ch="06" href="/transformers-from-scratch/course/ch06-mha.html">Transformers&nbsp;Ch&nbsp;06</a>
+widget draws this reshape step by step.</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · attention">
+  <div class="qitem" data-answer="2">
+    <div class="qq">In a WavLM Large layer on a 10 s clip (T = 499), what is the shape of the attention weights for a batch of 4?</div>
+    <div class="opts"><div class="opt">(4, 499, 1024)</div><div class="opt">(4, 499, 499)</div><div class="opt">(4, 16, 499, 499)</div><div class="opt">(4, 16, 499, 64)</div></div>
+    <div class="expl"><b>Answer.</b> One (T, T) map per head per clip: (B, H, T, T) = (4, 16, 499, 499). (4, 16, 499, 64) is q, k or v after the split; (4, 499, 1024) is the layer input and output.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Each row of an attention weight matrix sums to 1. Over which axis is the softmax taken, in (B, H, T<sub>q</sub>, T<sub>k</sub>)?</div>
+    <div class="opts"><div class="opt">The last, T<sub>k</sub>: each query's weights over all keys</div><div class="opt">T<sub>q</sub></div><div class="opt">H</div><div class="opt">B</div></div>
+    <div class="expl"><b>Answer.</b> A query distributes one unit of attention across keys. Softmax over queries would make each key's weights sum to 1, a different (and unusual) operation.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">With d<sub>h</sub> = 64 and no scaling, unit-variance q and k components give scores with standard deviation:</div>
+    <div class="opts"><div class="opt">1</div><div class="opt">64</div><div class="opt">0.125</div><div class="opt">8</div></div>
+    <div class="expl"><b>Answer: 8 = √64.</b> The variance of a sum of 64 independent unit-variance products is 64. Dividing by √64 brings it to 1.</div>
+  </div>
+</div>
+
+<h2>12.3 · Position: four schemes in speech models</h2>
+
+<p>Attention treats its input as a set: permute the frames and the outputs permute the same way. Speech is a sequence, so order has to
+be injected. The systems in this course use four different answers.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>scheme</th><th>used by</th><th>how</th></tr></thead>
+<tbody>
+<tr><td><b>Convolutional positional embedding</b></td><td>wav2vec 2.0, XLS-R, MMS, HuBERT, WavLM</td><td>x + GELU(Conv1d(D, D, kernel 128, groups 16, padding 64)(x)), with weight normalisation; the extra output frame from even-kernel padding is dropped. Relative position emerges from the kernel.</td></tr>
+<tr><td><b>Gated relative position bias</b></td><td>WavLM (in addition to the conv embedding)</td><td>a learned scalar per bucketed offset i − j added to the attention logits, gated by the query (Chapter 15)</td></tr>
+<tr><td><b>Sinusoidal absolute embedding</b></td><td>XLSR-Conformer and TCM code</td><td>x + PE, PE[t, 2i] = sin(t/10000<sup>2i/D</sup>), PE[t, 2i+1] = cos(·), added after the projection</td></tr>
+<tr><td><b>None explicit</b></td><td>XLSR-MamBo (stated in the paper)</td><td>the SSM layers placed first encode order through their recurrence; its transformer layers have no positional encoding</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The convolutional embedding is worth a moment. Its weight has shape (D, D/16, 128): each output channel looks at a 128-frame (2.56 s)
+window of the 64 input channels in its group. At D = 1024 that is 1024 × 64 × 128 = 8,388,608 weights, more than half the size of a
+transformer layer. It gives every frame a summary of its neighbourhood that depends on relative offsets, which is why these models
+handle any length without position tables.</p>
+
+<h2>12.4 · The layer: attention, FFN, residuals, normalisation</h2>
+
+<div class="mathblock">
+pre-LN:&nbsp; h = x + MHA(LN(x)),&nbsp;&nbsp; y = h + FFN(LN(h))&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; post-LN:&nbsp; h = LN(x + MHA(x)),&nbsp;&nbsp; y = LN(h + FFN(h))
+<span class="lbl">FFN(z) = GELU(z W<sub>1</sub> + b<sub>1</sub>) W<sub>2</sub> + b<sub>2</sub>, W<sub>1</sub> (D, 4D), W<sub>2</sub> (4D, D)</span>
+</div>
+
+<p>Post-LN normalises after each residual addition (original Transformer, wav2vec 2.0 Base: <code>do_stable_layer_norm = false</code>).
+Pre-LN normalises the input of each sub-block and leaves the residual path untouched, which trains more stably at depth; the large SSL
+models (wav2vec 2.0 Large, XLS-R, MMS, HuBERT Large, WavLM Large) set <code>do_stable_layer_norm = true</code> and add a final LayerNorm
+after the last layer. The distinction matters in Chapter 16: in a pre-LN stack the intermediate hidden states are <b>not</b> normalised,
+and their scale grows with depth.</p>
+
+<p>The FFN is applied to each frame independently; it is where most parameters live. XLSR-MamBo replaces it with <b>SwiGLU</b>,
+FFN(z) = (SiLU(zW<sub>1</sub>) ⊙ zW<sub>3</sub>)W<sub>2</sub>, a gated variant with three matrices.</p>
+
+<div class="example">
+<span class="t">Worked example: parameters of one XLS-R 300M layer</span>
+<div class="step"><div class="i">1</div><div>Attention: 4 × (1024 × 1024 + 1024) = 4,198,400.</div></div>
+<div class="step"><div class="i">2</div><div>FFN: (1024 × 4096 + 4096) + (4096 × 1024 + 1024) = 8,393,728.</div></div>
+<div class="step"><div class="i">3</div><div>Two LayerNorms: 2 × 2 × 1024 = 4,096. Total <b>12,596,224</b>; 24 layers = 302.3M of the encoder's 315.4M parameters (<code>test_ch14_param_counts</code>). Two thirds of every layer is FFN.</div></div>
+</div>
+
+<h3>The class token</h3>
+<p>To classify a sequence, XLSR-Conformer and TCM prepend a learnable vector, the [CLS] token, before the first block:
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> → (B, T + 1, D). It attends to every frame in
+every layer, and at the end x[:, 0] is fed to Linear(D, 2). The alternative is to pool the frame outputs (mean, attentive, MHFA: Chapter
+18). TCM's contribution (Chapter 19) is a way to enrich exactly this token with channel information.</p>
+
+<h2>12.5 · Cost at detector sequence lengths</h2>
+
+<p>Per layer and per clip, the linear maps cost 2·T·(4D² + 8D²) = 24TD² FLOPs (Q, K, V, O plus the two FFN matrices), and the attention
+matrix costs 4T²D (scores plus the weighted sum).</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>clip</th><th class="num">T</th><th class="num">linear GFLOPs / layer</th><th class="num">attention GFLOPs / layer</th><th class="num">attention / linear</th><th class="num">weights memory, fp32, 16 heads</th></tr></thead>
+<tbody>
+<tr><td>4.04 s crop</td><td class="num">201</td><td class="num">5.06</td><td class="num">0.165</td><td class="num">3.3%</td><td class="num">2.6 MB per layer</td></tr>
+<tr><td>20 s</td><td class="num">1,001</td><td class="num">25.2</td><td class="num">4.1</td><td class="num">16.3%</td><td class="num">64 MB per layer</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Attention's quadratic term is small at the crop lengths used to train detectors and only starts to matter for long utterances. That
+puts the efficiency argument for Mamba backends (Chapter 21) in proportion: in a 300M SSL detector the backend is a small fraction of the
+compute either way, and the encoder's own attention is what grows with length. The XLSR-Mamba paper's speed comparison is of whole-system
+real-time factor, including the encoder.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · layers and cost">
+  <div class="qitem" data-answer="1">
+    <div class="qq">Which statement about pre-LN stacks is true?</div>
+    <div class="opts"><div class="opt">Every intermediate hidden state is layer-normalised</div><div class="opt">The residual stream is never normalised inside the stack, so intermediate hidden states can grow in scale with depth; a final LayerNorm normalises only the output</div><div class="opt">They have no LayerNorm parameters</div><div class="opt">They cannot be fine-tuned</div></div>
+    <div class="expl"><b>Answer.</b> Pre-LN normalises sub-block inputs, not the stream. When you take hidden states from layer 12 of XLS-R (Chapter 16), they are un-normalised residual-stream values; layer weighting schemes often add a LayerNorm per layer for this reason.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Approximately what fraction of an XLS-R 300M transformer layer's parameters is in the FFN?</div>
+    <div class="opts"><div class="opt">One third</div><div class="opt">One half</div><div class="opt">One quarter</div><div class="opt">Two thirds (8.39M of 12.60M)</div></div>
+    <div class="expl"><b>Answer.</b> 8M·D² from the FFN versus 4D² from attention: 2/3. Any per-layer adaptation method (LoRA, adapters) touching only attention leaves most parameters alone.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why can wav2vec 2.0-family encoders process clips of any length without a maximum-position table?</div>
+    <div class="opts"><div class="opt">Their positional information comes from a convolution, which works at any length</div><div class="opt">They are trained on infinitely long clips</div><div class="opt">Attention is position-aware by itself</div><div class="opt">They truncate every input to 201 frames</div></div>
+    <div class="expl"><b>Answer.</b> A conv kernel slides over any length; there is no per-position parameter. Attention alone is permutation-equivariant. Inputs are not truncated by the model (only by the data loader).</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Attention = softmax(QKᵀ/√d<sub>h</sub>)V: content-weighted averaging. Rows sum to 1.</li>
+<li>Heads: <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> → reshape (B, T, H, d<sub>h</sub>) → transpose → <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="head">H</b>, <b data-axis="time">T</b>, <b data-axis="feat">d_h</b>)</span>; weights (B, H, T, T).</li>
+<li>Position: conv (wav2vec family), gated relative bias (WavLM), sinusoidal (Conformer/TCM code), implicit via SSM (MamBo).</li>
+<li>Layer = MHA + 4× FFN with residuals; pre-LN in large SSL models. D = 1024: 12,596,224 parameters, 2/3 in the FFN.</li>
+<li>At T = 201, attention's T² term is 3% of the layer: linear layers dominate.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">12.1</span><span class="ti">Permutation equivariance</span><span class="lvl">essential</span></div>
+<div class="eb"><p>With <code>mha</code> from <code>vdd/models.py</code>, show numerically that permuting the frames of x permutes the output identically. Then add a sinusoidal
+positional embedding before the layer and show that the property breaks.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>mha(x[:, p]) == mha(x)[:, p] to 10<sup>−12</sup> for any permutation p. With x + PE, the same permutation moves content but not the position vectors, so
+outputs no longer correspond.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">12.2</span><span class="ti">Implement a pre-LN layer and count it</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement a pre-LN transformer layer (MHA + GELU FFN, both with bias, two LayerNorms) in numpy for D = 1024, H = 16, FFN 4096, and check its
+parameter count equals <code>transformer_layer_params(1024, 4096)</code>. Run it on (2, 201, 1024).</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>12,596,224 parameters. Output (2, 201, 1024). Use different seeds for each weight matrix and scale them by 1/√D so activations stay O(1).</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">12.3</span><span class="ti">Predict, then measure: softmax saturation</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Draw q, k with unit-variance components for d<sub>h</sub> ∈ {16, 64, 256}, T = 201. Predict the average maximum attention weight per row with and without the
+1/√d<sub>h</sub> scaling, then measure.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Scaled: the maximum is modest and nearly independent of d<sub>h</sub> (a few times 1/201). Unscaled: it climbs towards 1 as d<sub>h</sub> grows, and with d<sub>h</sub> = 256 nearly
+every row is one-hot. One-hot rows have near-zero softmax gradients.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">12.4</span><span class="ti">Activation memory of an encoder forward pass</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>For one 201-frame clip through 24 layers (D = 1024, H = 16, FFN 4096) in fp32, estimate the activations stored for backpropagation: per layer
+roughly the layer input, Q, K, V, attention weights, attention output, FFN hidden (pre- and post-GELU). Then for batch 16.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Per layer: (6 × 201 × 1024 + 16 × 201² + 2 × 201 × 4096) × 4 bytes ≈ (1.23M + 0.65M + 1.65M) × 4 ≈ 14.1 MB; × 24 ≈ 340 MB per clip; batch 16 ≈ 5.4 GB.
+Add the conv encoder's long early activations (512 × 12,919 values in layer 1 alone) and fine-tuning XLS-R at batch 16–32 needs a large GPU,
+which is why recipes use small batches or gradient checkpointing (Chapter 16).</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">12.5</span><span class="ti">Class token versus mean pooling</span><span class="lvl">exploration</span></div>
+<div class="eb"><p>In a small transformer classifier on any frame-sequence task, compare a prepended CLS token with mean pooling of the outputs. Inspect the CLS token's
+attention weights in the last layer: which frames does it attend to?</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Accuracy is usually similar; the CLS attention is typically concentrated on a few frames, which makes it a crude explanation map. For detection,
+those frames are a starting point for asking where the evidence is (and whether it is silence).</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>A. Vaswani et al., "Attention is all you need", NeurIPS 2017.</li>
+<li>R. Xiong et al., "On layer normalization in the transformer architecture" (pre-LN), ICML 2020.</li>
+<li>A. Baevski et al., "wav2vec 2.0", NeurIPS 2020 (convolutional relative positional embedding) · S. Chen et al., "WavLM", <i>IEEE JSTSP</i> 2022 (gated relative position bias).</li>
+<li>N. Shazeer, "GLU variants improve transformer" (SwiGLU), 2020.</li>
+<li>Hugging Face <code>transformers</code>, <code>modeling_wav2vec2.py</code>: <code>Wav2Vec2PositionalConvEmbedding</code> and <code>Wav2Vec2EncoderStableLayerNorm</code>.</li>
+<li>The companion course: <a class="xref" data-course="transformers" data-ch="05" href="/transformers-from-scratch/course/ch05-attention.html">Transformers From Scratch, Ch 05–09</a>.</li>
+<li>Reference code: <code>vdd/models.py</code> (mha, transformer_layer_params) · tests: <code>tests/test_vdd.py</code> (test_ch12_attention_shapes, test_ch14_param_counts).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("12");</script>
+</body>
+</html>

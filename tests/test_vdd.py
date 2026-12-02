@@ -209,10 +209,30 @@ def test_ch10_losses():
     assert close(float(focal_loss(np.array(0.6))), 0.0817, 1e-4)
 
 
+def test_ch10_norm_and_oc():
+    assert np.allclose(layer_norm(np.array([1., 2, 3, 6]), eps=0), [-1.069, -0.5345, 0, 1.6036], atol=1e-3)
+    oc = lambda y, c: np.log1p(np.exp(20 * ((0.9 - c) if y == 0 else (c - 0.2))))
+    assert close(oc(0, .95), 0.313, 1e-3) and close(oc(0, .5), 8.0, 1e-3) and close(oc(1, .1), 0.127, 1e-3) and close(oc(1, .5), 6.0, 1e-2)
+    r = 0.0
+    for m in (2.0, 2.2, 1.8):
+        r = 0.9 * r + 0.1 * m
+    assert close(r, 0.54, 1e-12)
+
+
 def test_ch11_conv_arith():
     assert conv_out_len(64600, 129) == 64472
     assert receptive_field(W2V_KERNELS, W2V_STRIDES) == (400, 320)
     assert max_feature_map(np.arange(8.).reshape(1, 4, 2)).shape == (1, 2, 2)
+    n = conv_out_len(64000, 129) // 3; lens = [n]
+    for _ in range(6):
+        n //= 3; lens.append(n)
+    assert lens == [21290, 7096, 2365, 788, 262, 87, 29]                     # RawNet2 table
+    r = 1
+    for dil in (1, 2, 4, 8):
+        r += 2 * dil
+    assert r == 31 and receptive_field((5, 5, 3), (1, 1, 2)) == (11, 2)
+    H = np.abs(np.fft.rfft(sinc_bandpass(300, 600, 129, 16000), 4096)); f = np.fft.rfftfreq(4096, 1 / 16000)
+    assert close(H.max(), 0.92) and close(f[np.argmax(H)], 449.2, 0.1)
 
 
 def test_ch12_attention_shapes():

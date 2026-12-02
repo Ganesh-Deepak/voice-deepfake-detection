@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 11 — Convolutional Networks for Audio</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>11 · Convolutional Networks for Audio</h1>
+<p class="lead">Convolutions appear in every detector in this course: as the whole model (LCNN, RawNet2), as the
+front end of AASIST, as the seven-layer feature encoder inside every SSL model, as the module that makes a Conformer
+different from a Transformer, and as the short causal filter inside each Mamba block. This chapter does the arithmetic
+that predicts every output length and receptive field, then builds the blocks that recur: residual connections,
+squeeze-and-excitation, depthwise-separable convolutions, SincNet's constrained first layer, LCNN's max-feature-map,
+and the RawNet2 architecture whose front end AASIST inherited.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; a conv layer is a bank of FIR filters<br><a href="ch10-nn.html">Ch&nbsp;10</a> &mdash; layouts, BatchNorm, activations<div class="sep"></div><span class="k">Leads to</span><a href="ch13-wav2vec2.html">Ch&nbsp;13</a> &mdash; the 7-layer conv feature encoder<br><a href="ch17-aasist.html">Ch&nbsp;17</a> &mdash; AASIST's sinc front end and residual encoder<br><a href="ch19-conformer-tcm.html">Ch&nbsp;19</a> &mdash; the Conformer convolution module<div class="sep"></div><span class="k">Why this chapter</span>Every "why does it output 201 frames" or "how much context does this layer see" question is answered by two formulas in §11.1.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">A Conv1d maps <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="feat">C_in</b>, <b data-axis="time">T</b>)</span>
+to <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="feat">C_out</b>, <b data-axis="time">T_out</b>)</span> with T<sub>out</sub> = ⌊(T + 2p − d(k − 1) − 1)/s⌋ + 1;
+Conv2d does the same on a frequency-by-time map. Stacking layers grows the receptive field by (k − 1) times the accumulated stride
+at each layer, which is how wav2vec 2.0's seven layers reach 400 samples (25 ms) at a stride of 320 (20 ms). Residual connections let
+deep stacks train; squeeze-and-excitation reweights channels from a global summary; depthwise-separable convolutions cut parameters by
+nearly a factor of k. SincNet constrains each first-layer filter to an ideal band-pass with two learnable cut-offs, and anti-spoofing
+RawNet2 and AASIST go further and <b>fix</b> them. LCNN replaces ReLU with max-feature-map, the element-wise maximum of two halves of
+the channels, a competitive non-linearity that halves the width; LFCC-LCNN was an official ASVspoof 2021 baseline. RawNet2 turns
+64,000 samples into a (29, 512) frame sequence with fixed sinc filters and six residual blocks, then a GRU summarises it.</p>
+</div>
+
+<h2>11.1 · Two formulas: output length and receptive field</h2>
+
+<div class="mathblock">
+T<sub>out</sub> = ⌊ (T + 2p − d·(k − 1) − 1) / s ⌋ + 1
+<span class="lbl">kernel k, stride s, padding p per side, dilation d. Same for Conv1d, MaxPool1d and each axis of Conv2d</span>
+</div>
+
+<p>The <b>receptive field</b> of an output unit is the span of input samples that can affect it. For a stack of layers with
+kernels k<sub>l</sub>, strides s<sub>l</sub> (no dilation), track the receptive field r and the cumulative stride j ("jump", the distance in input
+samples between adjacent outputs):</p>
+
+<div class="mathblock">
+r<sub>l</sub> = r<sub>l−1</sub> + (k<sub>l</sub> − 1) · j<sub>l−1</sub>,&nbsp;&nbsp;&nbsp; j<sub>l</sub> = j<sub>l−1</sub> · s<sub>l</sub>,&nbsp;&nbsp;&nbsp; r<sub>0</sub> = j<sub>0</sub> = 1
+<span class="lbl">a later layer's kernel spans k − 1 gaps between its inputs, and each gap is j input samples wide (vdd/models.py: receptive_field)</span>
+</div>
+
+<div class="example">
+<span class="t">Worked example: the wav2vec 2.0 feature encoder</span>
+<p>Kernels (10, 3, 3, 3, 3, 2, 2), strides (5, 2, 2, 2, 2, 2, 2), no padding.</p>
+<div class="step"><div class="i">1</div><div>Layer 1: r = 1 + 9·1 = 10, j = 5. Layer 2: r = 10 + 2·5 = 20, j = 10. Layer 3: r = 20 + 2·10 = 40, j = 20. Layer 4: 40 + 2·20 = 80, j = 40. Layer 5: 80 + 2·40 = 160, j = 80.</div></div>
+<div class="step"><div class="i">2</div><div>Layer 6: r = 160 + 1·80 = 240, j = 160. Layer 7: r = 240 + 1·160 = <b>400</b>, j = <b>320</b>. Each output frame sees 400 samples (25 ms) and frames are 320 samples (20 ms) apart: the classic 25 ms / 20 ms analysis of Chapter 4, learned.</div></div>
+<div class="step"><div class="i">3</div><div>Lengths for the 64,600-sample crop: 64,600 → 12,919 → 6,459 → 3,229 → 1,614 → 806 → 403 → <b>201</b> frames (<code>w2v_frame_lengths</code>). Chapter 13 shows this in a widget. A 400-sample input yields exactly 1 frame; 399 samples yield 0.</div></div>
+</div>
+
+<p><b>Dilation</b> spaces the kernel taps d samples apart, growing the receptive field without adding parameters or reducing length.
+Four layers of k = 3 with dilations 1, 2, 4, 8 reach 1 + 2(1 + 2 + 4 + 8) = 31 samples with stride 1, the WaveNet trick. Three
+undilated k = 3 layers reach only 7; with stride 2 each, 15.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · conv arithmetic">
+  <div class="qitem" data-answer="1">
+    <div class="qq">nn.Conv1d(512, 512, kernel_size=3, stride=2) applied to (B, 512, 1614). Output shape?</div>
+    <div class="opts"><div class="opt">(B, 512, 807)</div><div class="opt">(B, 512, 806)</div><div class="opt">(B, 512, 1612)</div><div class="opt">(B, 256, 806)</div></div>
+    <div class="expl"><b>Answer: 806.</b> ⌊(1614 − 3)/2⌋ + 1 = ⌊805.5⌋ + 1 = 806 (layer 5 of the wav2vec 2.0 encoder). 807 forgets the floor; 1612 is stride 1; channel count is C<sub>out</sub> = 512.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">What is the receptive field of two stacked Conv1d(k=5, s=1) followed by one Conv1d(k=3, s=2)?</div>
+    <div class="opts"><div class="opt">13</div><div class="opt">7</div><div class="opt">15</div><div class="opt">11</div></div>
+    <div class="expl"><b>Answer: 11.</b> r: 1 → 5 → 9 → 9 + 2·1 = 11 (the stride of the last layer does not widen its own receptive field; it only spaces its outputs). 13 would treat the last kernel as 5 wide.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A 2-D map of shape (B, 1, 70, 64472) goes through max_pool2d with kernel (3, 3). Output?</div>
+    <div class="opts"><div class="opt">(B, 1, 23, 21490)</div><div class="opt">(B, 1, 70, 21490)</div><div class="opt">(B, 3, 23, 21490)</div><div class="opt">(B, 1, 24, 21491)</div></div>
+    <div class="expl"><b>Answer.</b> Pooling defaults to stride = kernel: ⌊70/3⌋ = 23 and ⌊64472/3⌋ = 21490. This is exactly AASIST's first pooling (Chapter 17); channels are unchanged.</div>
+  </div>
+</div>
+
+<h2>11.2 · Blocks that recur</h2>
+
+<h3>Residual blocks</h3>
+<p>y = x + F(x), where F is two or three conv/BN/activation layers. If F's output has a different channel count or length, the skip path
+gets a 1×1 conv (and pooling) to match. The identity path gives gradients a direct route through deep stacks, and lets each block learn
+a correction rather than a whole new representation. RawNet2, AASIST, ResNet-style countermeasures and every Transformer and Mamba layer
+use this pattern.</p>
+
+<h3>Squeeze-and-excitation (SE)</h3>
+<p>A channel attention block: average each channel over time (squeeze), pass the (B, C) summary through a small bottleneck MLP, and
+scale every channel by the resulting weight in (0, 1).</p>
+<pre><code>s = x.mean(axis=-1)                       # (B, C, T) -> (B, C)       squeeze over time
+w = sigmoid(relu(s @ W1 + b1) @ W2 + b2)  # (B, C) -> (B, C/r) -> (B, C)   W1 (C, C/r), W2 (C/r, C)
+y = x * w[:, :, None]                     # (B, C, T)                 excite: rescale channels</code></pre>
+<p>For C = 64 and r = 8 that is 64·8 + 8 + 8·64 + 64 = 1,096 parameters. RawNet2's <b>filter-wise feature map scaling</b> (FMS) is a close
+relative: one linear layer and a sigmoid per block, applied both multiplicatively and additively.</p>
+
+<h3>Depthwise-separable convolution</h3>
+<p>Replace one k-tap conv mixing all channels (C<sub>in</sub>·C<sub>out</sub>·k weights) with a <b>depthwise</b> conv (one k-tap filter per channel,
+<code>groups=C</code>, C·k weights) followed by a <b>pointwise</b> 1×1 conv (C<sub>in</sub>·C<sub>out</sub>). For a 3×3 conv with 64 channels: 36,928 parameters
+versus 4,800 for the separable version, 7.7× fewer. The Conformer convolution module (Chapter 19) and Mamba's short causal convolution
+(Chapter 20) are depthwise.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · blocks">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A residual block maps (B, 32, 23, 7163) to (B, 64, 23, 2387). What must the skip path do?</div>
+    <div class="opts"><div class="opt">Nothing; add directly</div><div class="opt">Transpose</div><div class="opt">Change channels 32 → 64 (a 1×1 or small conv) and reduce time 7163 → 2387 (the same pooling as the main path)</div><div class="opt">Drop the skip</div></div>
+    <div class="expl"><b>Answer.</b> Addition needs identical shapes. AASIST's blocks use a downsample conv when channels change and apply the max-pool after the sum, which handles time for both paths.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Squeeze-and-excitation computes its channel weights from a time average. What can it NOT do?</div>
+    <div class="opts"><div class="opt">Emphasise a channel at some times and suppress it at others</div><div class="opt">Suppress a channel everywhere</div><div class="opt">Depend on the input clip</div><div class="opt">Learn during training</div></div>
+    <div class="expl"><b>Answer.</b> One weight per channel per clip, constant over time. Time-varying emphasis needs attention over frames (Chapters 12, 18). SE weights do depend on the clip and are learned.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">A depthwise Conv1d with 288 channels and kernel 31 (the Conformer module at d = 144, expansion 2) has how many weights, excluding bias?</div>
+    <div class="opts"><div class="opt">288 × 288 × 31</div><div class="opt">31</div><div class="opt">288 × 288</div><div class="opt">288 × 31 = 8,928</div></div>
+    <div class="expl"><b>Answer.</b> One 31-tap filter per channel: 8,928 (+288 biases). The dense version would be 2,571,264, 288× more.</div>
+  </div>
+</div>
+
+<h2>11.3 · SincNet: a first layer with two parameters per filter</h2>
+
+<p>An ideal band-pass filter from f<sub>1</sub> to f<sub>2</sub> Hz has a rectangular frequency response; its impulse response is the difference of
+two sinc low-passes. SincNet (Ravanelli and Bengio 2018) makes this the first layer, learning only the cut-offs:</p>
+
+<div class="mathblock">
+g[n] = 2f<sub>2</sub> sinc(2f<sub>2</sub> n) − 2f<sub>1</sub> sinc(2f<sub>1</sub> n),&nbsp;&nbsp; n in seconds, centred;&nbsp;&nbsp; then × Hamming window
+<span class="lbl">sinc(u) = sin(πu)/(πu). Two parameters per filter instead of k (vdd/models.py: sinc_bandpass)</span>
+</div>
+
+<p>A 129-tap sinc band-pass for 300–600 Hz at 16 kHz has its peak gain (0.92) at 449 Hz and is down to 0.0025 at 100 Hz and 0.0005 at
+1 kHz. Truncating to 129 taps and windowing makes the edges gradual, which is why short filters cannot resolve narrow bands at low
+frequency (Chapter 4's trade-off again).</p>
+
+<p>Anti-spoofing went one step further. Tak et al. (2021) report that on ASVspoof 2019 LA, with only six attacks in training,
+<b>learning</b> the sinc cut-offs overfits, so RawNet2 for anti-spoofing <b>fixes</b> them, initialising them on mel, linear or inverse-mel
+scales (motivated by Chapter 6). AASIST does the same: its code builds 70 mel-spaced sinc filters of 129 taps (the config says 128,
+forced to be odd) as a fixed buffer, not a trainable parameter.</p>
+
+<h2>11.4 · LCNN and the max-feature-map</h2>
+
+<p>The Light CNN family replaces ReLU with <b>max-feature-map</b> (MFM): split the C channels into two halves and keep their
+element-wise maximum.</p>
+
+<div class="mathblock">
+MFM(x)[c, …] = max( x[c, …], x[c + C/2, …] ),&nbsp; c = 0…C/2 − 1&nbsp;&nbsp;&nbsp; (B, C, K, T) → (B, C/2, K, T)
+<span class="lbl">a competitive "maxout" with two pieces: each output channel picks whichever of a pair of learned detectors responds more</span>
+</div>
+
+<p>MFM halves the width after every conv, so LCNNs stay small, and its competition between filter pairs acts as feature selection.
+The STC system for ASVspoof 2019 (Lavrentyeva et al.) applied an LCNN to log spectrograms, LFCC and CQT, with this layout on an input
+of 864 × 600 (frequency × time):</p>
+
+<pre><code class="nohl">Conv 5×5, 64 → MFM → 32 · MaxPool 2×2                       (431, 300, 32)
+Conv 1×1, 64 → MFM → 32 · BN · Conv 3×3, 96 → MFM → 48 · MaxPool 2×2 · BN       (215, 150, 48)
+Conv 1×1, 96 → MFM → 48 · BN · Conv 3×3, 128 → MFM → 64 · MaxPool 2×2           (107, 75, 64)
+Conv 1×1, 128 → MFM → 64 · BN · Conv 3×3, 64 → MFM → 32 · BN
+Conv 1×1, 64 → MFM → 32 · BN · Conv 3×3, 64 → MFM → 32 · MaxPool 2×2          (53, 37, 32)
+FC 160 → MFM → 80 · BN · FC 2                                (angular-margin softmax)</code></pre>
+
+<p>ASVspoof 2021 adopted an LFCC front end with an LCNN back end (plus LSTM layers and average pooling) as its baseline B3.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · SincNet and LCNN">
+  <div class="qitem" data-answer="1">
+    <div class="qq">How many trainable parameters does a SincNet first layer with 128 filters of 129 taps have, and how many would a free Conv1d(1, 128, 129) have (no bias)?</div>
+    <div class="opts"><div class="opt">128 and 128</div><div class="opt">256 and 16,512</div><div class="opt">129 and 16,512</div><div class="opt">16,512 and 16,512</div></div>
+    <div class="expl"><b>Answer.</b> Two cut-offs per filter: 256 (SincNet parameterises a low cut-off and a bandwidth). Free conv: 128 × 129 = 16,512. In anti-spoofing RawNet2 and AASIST, even the 256 are frozen.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">An LCNN conv produces (B, 96, 431, 300). After MFM?</div>
+    <div class="opts"><div class="opt">(B, 96, 215, 150)</div><div class="opt">(B, 192, 431, 300)</div><div class="opt">(B, 48, 431, 300)</div><div class="opt">(B, 48, 215, 150)</div></div>
+    <div class="expl"><b>Answer.</b> MFM halves channels only; spatial size is unchanged (pooling, a separate step, halves it).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why did fixing (not learning) the sinc cut-offs help anti-spoofing RawNet2?</div>
+    <div class="opts"><div class="opt">With only six training attacks, learnable cut-offs could tune themselves to those attacks' specific spectral quirks and overfit; fixed, broadly spaced filters keep coverage for unseen attacks</div><div class="opt">Fixed filters are faster on GPU</div><div class="opt">Learning cut-offs is mathematically impossible</div><div class="opt">Because sinc filters have no gradient</div></div>
+    <div class="expl"><b>Answer.</b> This is the authors' stated reason (training-data sparsity). Speed is unaffected; the cut-offs are differentiable, as SincNet shows.</div>
+  </div>
+</div>
+
+<h2>11.5 · RawNet2 for anti-spoofing, end to end</h2>
+
+<p>Tak et al. 2021 (later the ASVspoof 2021 baseline B4) adapted RawNet2 from speaker verification. Input: 64,000 samples (≈4 s), cropped
+or tiled.</p>
+
+<pre><code class="nohl">waveform                         (B, 64000)
+fixed sinc conv, 128 filters, 129 taps   (B, 128, 63872)
+max-pool 3, BN, LeakyReLU        (B, 128, 21290)
+2 residual blocks (128 ch), each: BN, LeakyReLU, Conv(3), BN, LeakyReLU, Conv(3), max-pool 3, FMS
+                                 (B, 128, 7096) -> (B, 128, 2365)
+4 residual blocks (512 ch), same pattern
+                                 (B, 512, 788) -> 262 -> 87 -> (B, 512, 29)
+transpose                        (B, 29, 512)
+GRU, 1024 hidden units           (B, 1024)       last hidden state summarises 29 frames
+FC 1024, output layer 2          (B, 2)</code></pre>
+
+<p>Every length above follows from §11.1: 64,000 − 129 + 1 = 63,872; ⌊63,872/3⌋ = 21,290; and six further divisions by 3 give 7,096,
+2,365, 788, 262, 87, 29. Training: Adam, learning rate 10<sup>−4</sup>, 100 epochs, batch 32. The 29 final frames each summarise about
+138 ms of audio (64,000/29 samples, ignoring overlap), and the GRU is the only component that sees the whole utterance.</p>
+
+<p>On ASVspoof 2021 LA this baseline scores 9.50% EER (min t-DCF 0.4257) and 22.38% EER on 2021 DF, as reproduced in the TCM paper's
+comparison table. AASIST (Chapter 17) keeps the sinc front end and the residual encoder, and replaces the GRU with graph attention
+over spectral and temporal nodes; SSL models (Part III) replace the sinc front end itself.</p>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>T<sub>out</sub> = ⌊(T + 2p − d(k − 1) − 1)/s⌋ + 1; r<sub>l</sub> = r<sub>l−1</sub> + (k − 1)j<sub>l−1</sub>, j<sub>l</sub> = j<sub>l−1</sub>s<sub>l</sub>. wav2vec 2.0 encoder: r = 400, j = 320; 64,600 → 201.</li>
+<li>Residual, SE/FMS, depthwise-separable: the three blocks to recognise on sight.</li>
+<li>SincNet: band-pass filters with two parameters each; anti-spoofing fixes them (RawNet2: 128 × 129 taps; AASIST: 70 × 129 taps, mel-spaced).</li>
+<li>MFM = max of channel halves; LCNN stays small and was the 2021 B3 back end. RawNet2: (B, 64000) → (B, 512, 29) → GRU → (B, 2).</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">11.1</span><span class="ti">A shape tracer</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Write a function that takes a list of layers (kind, k, s, p, d, C<sub>out</sub>) and an input shape and prints the output shape and receptive field after each.
+Check it on the wav2vec 2.0 encoder and on the RawNet2 table.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Combine <code>conv_out_len</code> and the r/j recursion (with d: replace (k − 1) by d(k − 1)). RawNet2's receptive field at the GRU input is large: compute it
+and compare with the 138 ms frame spacing.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">11.2</span><span class="ti">Frequency responses of a sinc bank</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Build 70 mel-spaced sinc band-passes of 129 taps between 0 and 8 kHz (71 edges linearly spaced in mel) and plot all their magnitude
+responses on one axis. Which filters are badly formed, and why?</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The lowest filters are only tens of Hz wide, but a 129-tap filter's main lobe is about 2 × 16000/129 ≈ 250 Hz wide: they come out as broad,
+weak, overlapping low-pass-like filters. High filters are well formed. This is the same reason the CQT needs very long windows at low frequency.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">11.3</span><span class="ti">Predict, then measure: MFM vs ReLU</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Train two small 2-D CNNs on log spectrograms of a toy two-class task (for example clean speech versus speech with an added 6.5 kHz tone), one with ReLU and
+C channels, one with MFM and 2C channels before each MFM (so equal width after activation). Predict parameter counts and which converges faster.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The MFM model has about twice the conv parameters for the same post-activation width. On easy tasks both converge; MFM often reaches a lower loss with
+fewer epochs on small data, consistent with its use in low-data anti-spoofing, but the effect size depends on the task. Report the comparison honestly.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">11.4</span><span class="ti">Compute cost of a raw-waveform front end</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>Count multiply-accumulates for RawNet2's sinc layer and first residual block (two Conv1d(128, 128, 3) on 21,290 frames) per clip. What fraction of a
+forward pass is the first layer?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Sinc: 128 × 63,872 × 129 = 1.05 × 10<sup>9</sup> MACs. Residual-block convs (k = 3, length-preserving, before each pool): block 1 at 21,290 frames
+2 × 128 × 128 × 3 × 21,290 = 2.09 × 10<sup>9</sup>; block 2 at 7,096: 0.70 × 10<sup>9</sup>; block 3 at 2,365 (128→512 then 512→512): 2.33 × 10<sup>9</sup>;
+blocks 4–6 at 788, 262, 87: 1.24, 0.41 and 0.14 × 10<sup>9</sup>. Total ≈ 7.96 × 10<sup>9</sup> MACs, of which the sinc layer is 13% and the first
+two stages 40%: the long early time axis is what costs, which is why these networks pool early.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">11.5</span><span class="ti">Dilation instead of pooling</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Design a stack of k = 3 Conv1d layers with stride 1 and dilations that reaches a receptive field of at least 400 samples. How many layers, and how
+does its output length compare with the wav2vec 2.0 encoder's?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Dilations 1, 2, 4, …, 128 give r = 1 + 2(255) = 511 ≥ 400 with 8 layers. Output length stays ≈ N (64,600 frames instead of 201): the same context at 320×
+the frame rate and 320× the compute downstream. Strides buy speed by discarding temporal resolution; dilations keep it.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>M. Ravanelli and Y. Bengio, "Speaker recognition from raw waveform with SincNet", SLT 2018, <a href="https://arxiv.org/abs/1808.00158">arXiv:1808.00158</a>.</li>
+<li>H. Tak et al., "End-to-end anti-spoofing with RawNet2", ICASSP 2021, <a href="https://arxiv.org/abs/2011.01108">arXiv:2011.01108</a> (Table 1 is the architecture above).</li>
+<li>G. Lavrentyeva et al., "STC antispoofing systems for the ASVspoof2019 challenge", Interspeech 2019, <a href="https://arxiv.org/abs/1904.05576">arXiv:1904.05576</a> (LCNN layout).</li>
+<li>X. Wu, R. He, Z. Sun and T. Tan, "A light CNN for deep face representation with noisy labels", <i>IEEE TIFS</i> 2018 (max-feature-map).</li>
+<li>K. He et al., "Deep residual learning", CVPR 2016 · J. Hu, L. Shen and G. Sun, "Squeeze-and-excitation networks", CVPR 2018 · F. Chollet, "Xception" (depthwise separable), CVPR 2017.</li>
+<li>W. Luo et al., "Understanding the effective receptive field in deep convolutional neural networks", NeurIPS 2016.</li>
+<li>Reference code: <code>vdd/models.py</code> (conv_out_len, receptive_field, w2v_frame_lengths, sinc_bandpass, max_feature_map) · tests: <code>tests/test_vdd.py</code> (test_ch11_conv_arith).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("11");</script>
+</body>
+</html>

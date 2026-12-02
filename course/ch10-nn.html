@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 10 — Neural Network Mechanics for Audio</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>10 · Neural Network Mechanics for Audio</h1>
+<p class="lead">Detectors are assembled from a small set of parts: linear maps, element-wise non-linearities,
+normalisation layers, a loss and an optimiser. Audio adds one complication everywhere: tensors have a time axis
+whose length varies, and libraries disagree about whether channels come before or after it. This chapter fixes the
+conventions, defines each part with its exact shape behaviour, makes the one hidden state in common layers (BatchNorm's
+running statistics) explicit, and derives the losses that the backends of Part IV actually use: weighted
+cross-entropy, focal loss and one-class softmax.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; linear maps and convolution<br><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; what the scores are for<div class="sep"></div><span class="k">Leads to</span><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; convolutional layers<br><a href="ch12-transformer.html">Ch&nbsp;12</a> &mdash; attention layers<div class="sep"></div><span class="k">Why this chapter</span>Every architecture chapter uses these parts by name. When a model misbehaves, it is usually one of them used on the wrong axis.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">Convolutions want <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="feat">C</b>, <b data-axis="time">T</b>)</span>
+(channels first), while linear layers, LayerNorm and attention act on the last axis and want
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span>: every detector is a sequence of
+these two layouts joined by transposes. A linear layer applies the same (D<sub>in</sub>, D<sub>out</sub>) matrix to every frame; GELU, SiLU,
+SELU and GLU are the non-linearities you will meet. BatchNorm normalises each channel with statistics over batch and time and
+keeps <b>running averages as state</b>, so it behaves differently in training and evaluation; LayerNorm and RMSNorm normalise
+each frame on its own and have no state. Two-class softmax cross-entropy is equivalent to a sigmoid on the logit difference;
+SSL detectors weight it [0.1, 0.9] towards the rare bona fide class, XLSR-MamBo uses focal loss, which divides the loss of an
+already-confident example by (1 − p)<sup>−γ</sup>, and one-class softmax pulls bona fide embeddings into a tight cone. AdamW
+with tiny learning rates (10<sup>−6</sup> to 10<sup>−5</sup>) is how a 300M-parameter encoder is fine-tuned without being
+destroyed.</p>
+</div>
+
+<h2>10.1 · Layouts: channels first, channels last</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>layer</th><th>expects</th><th>acts along</th></tr></thead>
+<tbody>
+<tr><td><code>nn.Conv1d</code>, <code>nn.BatchNorm1d</code>, <code>nn.MaxPool1d</code></td><td><span class="shp">(<b data-axis="batch">B</b>, <b data-axis="feat">C</b>, <b data-axis="time">T</b>)</span></td><td>time (conv, pool), channel statistics (BN)</td></tr>
+<tr><td><code>nn.Conv2d</code>, <code>nn.BatchNorm2d</code></td><td>(B, C, H, W), e.g. <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="feat">C</b>, <b data-axis="headdim">K</b>, <b data-axis="time">T</b>)</span></td><td>frequency and time</td></tr>
+<tr><td><code>nn.Linear</code>, <code>nn.LayerNorm</code>, attention, Mamba</td><td><span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span></td><td>the last axis (features of one frame)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The wav2vec 2.0 encoder (Chapter 13) is the canonical example: its conv feature encoder produces
+<span class="shp">(<b data-axis="batch">B</b>, 512, <b data-axis="time">T</b>)</span>, which is transposed to
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, 512)</span> before the projection and the transformer. AASIST
+(Chapter 17) goes the other way and builds a 2-D map with frequency and time. Get a transpose wrong when C = T (say both 128)
+and nothing errors.</p>
+
+<div class="box gotcha">
+<span class="t">Square tensors hide transposes</span>
+<p style="margin-bottom:0">A (B, 128, 128) tensor is legal in both layouts. Test every module with lengths that differ from every
+channel count (T = 201, D = 144, for example) so that a swapped axis fails loudly. The reference tests use T = 201 and 202 for this
+reason.</p>
+</div>
+
+<h2>10.2 · Linear layers and non-linearities</h2>
+
+<div class="mathblock">
+y = x W + b,&nbsp;&nbsp; x (B, T, D<sub>in</sub>), W (D<sub>in</sub>, D<sub>out</sub>), b (D<sub>out</sub>,) &nbsp;⟹&nbsp; y (B, T, D<sub>out</sub>)
+<span class="lbl">the same matrix for every frame of every clip; parameters D<sub>in</sub>·D<sub>out</sub> + D<sub>out</sub> (PyTorch stores W transposed, (D<sub>out</sub>, D<sub>in</sub>))</span>
+</div>
+
+<p>A linear layer is a 1×1 convolution: it mixes channels within a frame and never looks at neighbouring frames. The
+projection Linear(1024, 144) at the front of XLSR-Conformer has 1024 × 144 + 144 = 147,600 parameters.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>activation</th><th>formula</th><th>value at 1 / −1</th><th>used in</th></tr></thead>
+<tbody>
+<tr><td>ReLU</td><td>max(0, x)</td><td>1 / 0</td><td>ResNets</td></tr>
+<tr><td>GELU</td><td>x·Φ(x)</td><td>0.8413 / −0.1587</td><td>wav2vec 2.0, HuBERT, WavLM transformers; TCM head tokens</td></tr>
+<tr><td>SiLU (Swish)</td><td>x·σ(x)</td><td>0.7311 / −0.2689</td><td>Conformer FFN and conv module; Mamba</td></tr>
+<tr><td>SELU</td><td>λx for x &gt; 0, λα(e<sup>x</sup> − 1) otherwise; λ = 1.0507, α = 1.6733</td><td>1.0507 / −1.1113</td><td>AASIST, RawNet2</td></tr>
+<tr><td>GLU</td><td>split channels into a and g: a ⊙ σ(g)</td><td>(halves the channels)</td><td>Conformer conv module</td></tr>
+<tr><td>Max-Feature-Map</td><td>split channels into a and b: max(a, b)</td><td>(halves the channels)</td><td>LCNN (Chapter 11)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10.3 · Normalisation layers, and the state BatchNorm keeps</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>layer, input (B, C, T) or (B, T, D)</th><th>statistics computed over</th><th>parameters</th><th>state</th></tr></thead>
+<tbody>
+<tr><td>BatchNorm1d(C)</td><td>B and T, separately per channel</td><td>γ, β: (C,) each</td><td><b>running_mean, running_var: (C,) each, updated every training step</b></td></tr>
+<tr><td>LayerNorm(D)</td><td>D, separately per frame</td><td>γ, β: (D,)</td><td>none</td></tr>
+<tr><td>RMSNorm(D)</td><td>D (no mean subtraction)</td><td>γ: (D,)</td><td>none</td></tr>
+<tr><td>GroupNorm(G, C)</td><td>C/G channels × T, per clip</td><td>γ, β: (C,)</td><td>none</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="example">
+<span class="t">Worked example: LayerNorm of one frame</span>
+<div class="step"><div class="i">1</div><div>x = [1, 2, 3, 6] (D = 4). Mean μ = 3, variance (biased) σ² = (4 + 1 + 0 + 9)/4 = 3.5.</div></div>
+<div class="step"><div class="i">2</div><div>(x − μ)/√3.5 = [−1.069, −0.535, 0, 1.604], then γ ⊙ · + β. Each frame is normalised by its own statistics, so the result does not depend on the batch, the clip length or the mode.</div></div>
+</div>
+
+<p>BatchNorm is different, and it is the one layer in common use with hidden state. In <b>training</b> mode it normalises with the
+current batch's mean and variance and updates two buffers; in <b>evaluation</b> mode it uses the buffers instead. Written out:</p>
+
+<pre><code># state (per channel): running_mean (C,), running_var (C,), initialised to 0 and 1
+# training step with input x of shape (B, C, T):
+mu  = x.mean(axis=(0, 2))                         # (C,)  over batch AND time
+var = x.var(axis=(0, 2))                          # (C,)  biased, used to normalise
+y   = (x - mu[None, :, None]) / np.sqrt(var[None, :, None] + eps) * gamma[None, :, None] + beta[None, :, None]
+running_mean = (1 - m) * running_mean + m * mu    # m = 0.1 (PyTorch "momentum")
+running_var  = (1 - m) * running_var  + m * var * n / (n - 1)    # unbiased, n = B*T
+# evaluation: the same formula with running_mean, running_var in place of mu, var</code></pre>
+
+<p>With m = 0.1, three batches with channel means 2.0, 2.2 and 1.8 move running_mean from 0 to 0.2, 0.4, 0.54: the buffer is a
+slow exponential average, and early in training it lags far behind the true statistics. Three practical consequences for
+detectors:</p>
+<ul>
+<li><b>Forgetting <code>model.eval()</code></b> at test time normalises each test batch by its own statistics, so a trial's score depends
+on which other trials share its batch. For a detector this is a silent, data-dependent bug.</li>
+<li><b>Batch size 1</b> at test time is fine in eval mode and broken in train mode.</li>
+<li><b>Domain shift</b>: running statistics estimated on clean 2019 LA audio are wrong for codec-processed 2021 audio. Some systems
+re-estimate them on unlabelled target data.</li>
+</ul>
+
+<div class="quiz" data-title="Checkpoint 1 · layouts and normalisation">
+  <div class="qitem" data-answer="2">
+    <div class="qq">x has shape (B, 201, 1024) from an SSL encoder. Which layer can be applied directly, without a transpose?</div>
+    <div class="opts"><div class="opt">nn.Conv1d(1024, 128, 3)</div><div class="opt">nn.BatchNorm1d(1024)</div><div class="opt">nn.LayerNorm(1024) followed by nn.Linear(1024, 128)</div><div class="opt">nn.MaxPool1d(3)</div></div>
+    <div class="expl"><b>Answer.</b> LayerNorm and Linear act on the last axis, which is the 1,024 features. Conv1d, BatchNorm1d and MaxPool1d treat axis 1 as channels, which here is time (201): Conv1d and BatchNorm1d would raise shape errors, MaxPool1d would silently pool over features.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A detector with BatchNorm is evaluated in train mode by mistake, on batches that are either all bona fide or all spoof. What happens?</div>
+    <div class="opts"><div class="opt">Each batch is normalised by its own statistics, partly removing exactly the class differences the model relies on, and scores depend on batch composition</div><div class="opt">Nothing: BatchNorm is deterministic</div><div class="opt">The running statistics are used</div><div class="opt">It raises an error</div></div>
+    <div class="expl"><b>Answer.</b> Train-mode BN subtracts the batch mean per channel. In a single-class batch that mean carries the class signal. Running stats are used only in eval mode. Nothing errors.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">How many trainable parameters and how many state values does BatchNorm2d(64) have?</div>
+    <div class="opts"><div class="opt">128 parameters, no state</div><div class="opt">64 parameters, 64 state values</div><div class="opt">256 parameters</div><div class="opt">128 parameters (γ, β) and 129 state values (running mean, running var, and a batch counter)</div></div>
+    <div class="expl"><b>Answer.</b> γ and β are (64,) each. The buffers are running_mean (64), running_var (64) and num_batches_tracked (a scalar). Buffers are saved in the state dict but not trained by the optimiser.</div>
+  </div>
+</div>
+
+<h2>10.4 · Losses for a two-class detector</h2>
+
+<h3>Softmax cross-entropy, and why it equals a sigmoid</h3>
+
+<p>Most detectors end in Linear(d, 2), producing logits z = (z<sub>spoof</sub>, z<sub>bona</sub>) (class order follows the code; SSL-AASIST,
+TCM and XLSR-Mamba use index 0 for spoof and 1 for bona fide). The probability of bona fide is</p>
+
+<div class="mathblock">
+p<sub>bona</sub> = <span class="frac"><span class="n">e<sup>z<sub>bona</sub></sup></span><span class="d">e<sup>z<sub>spoof</sub></sup> + e<sup>z<sub>bona</sub></sup></span></span> = σ(z<sub>bona</sub> − z<sub>spoof</sub>),&nbsp;&nbsp;&nbsp; ℒ = −log p<sub>y</sub>
+<span class="lbl">only the difference of the two logits matters; it is the natural detection score, and (with balanced classes) an uncalibrated LLR</span>
+</div>
+
+<p>So a 2-way softmax is a 1-way sigmoid with a redundant parameter. Many systems report the bona fide logit or the logit
+difference as the score; Chapter 9's metrics apply directly.</p>
+
+<h3>Weighted cross-entropy</h3>
+
+<p>ASVspoof 2019 LA training has 2,580 bona fide and 22,800 spoofed utterances, a ratio of about 1 : 8.8. With plain cross-entropy
+the model is rewarded for leaning towards "spoof". SSL-AASIST, XLSR-Conformer, TCM and XLSR-Mamba use
+<code>CrossEntropyLoss(weight=[0.1, 0.9])</code>, which in PyTorch computes</p>
+
+<div class="mathblock">
+ℒ = <span class="frac"><span class="n"><span class="op">Σ</span><sub>i</sub> w<sub>y<sub>i</sub></sub> · (−log p<sub>y<sub>i</sub></sub>)</span><span class="d"><span class="op">Σ</span><sub>i</sub> w<sub>y<sub>i</sub></sub></span></span>
+<span class="lbl">a weighted MEAN: the denominator is the sum of the weights in the batch, not the batch size</span>
+</div>
+
+<div class="example">
+<span class="t">Worked example: three trials, weighted and unweighted</span>
+<p>Logits (spoof, bona): trial 1 (2, 0) label spoof; trial 2 (0, 1) label bona; trial 3 (1, 1) label bona.</p>
+<div class="step"><div class="i">1</div><div>Per-trial NLL: −log σ(2) = 0.1269; −log σ(1) = 0.3133; −log 0.5 = 0.6931.</div></div>
+<div class="step"><div class="i">2</div><div>Unweighted mean: (0.1269 + 0.3133 + 0.6931)/3 = <b>0.3778</b>.</div></div>
+<div class="step"><div class="i">3</div><div>Weights 0.1, 0.9, 0.9: (0.1 × 0.1269 + 0.9 × 0.3133 + 0.9 × 0.6931)/(0.1 + 0.9 + 0.9) = 0.9184/1.9 = <b>0.4834</b> (<code>weighted_ce</code>, asserted). The bona fide trials now carry 95% of the loss.</div></div>
+</div>
+
+<h3>Focal loss</h3>
+
+<p>XLSR-MamBo trains with focal loss (Lin et al. 2017), which shrinks the loss of examples the model already gets right:</p>
+
+<div class="mathblock">
+FL(p) = −α (1 − p)<sup>γ</sup> log p
+<span class="lbl">p = predicted probability of the TRUE class; γ = 2 is the common choice; γ = 0 recovers cross-entropy</span>
+</div>
+
+<p>At p = 0.9, cross-entropy is 0.1054 and focal loss (γ = 2) is 0.00105, a hundredfold reduction; at p = 0.6 they are 0.5108 and
+0.0817, about sixfold. With 22,800 easy spoofs, the summed gradient of confidently classified examples otherwise drowns out the hard
+ones; focal loss makes the hard cases (unusual attacks, borderline bona fide) dominate training.</p>
+
+<h3>One-class softmax</h3>
+
+<p>Zhang, Jiang and Duan (2021) argued that bona fide speech is one class, while "spoof" is an open set that grows with every new
+generator, so the loss should compact bona fide embeddings and merely push spoofs away. With an embedding x, a learned direction w,
+and the cosine c = ŵ·x̂:</p>
+
+<div class="mathblock">
+ℒ<sub>OC</sub> = <span class="frac"><span class="n">1</span><span class="d">N</span></span> <span class="op">Σ</span> log(1 + e<sup>α (m<sub>y</sub> − c)(−1)<sup>y</sup></sup>),&nbsp;&nbsp; y = 0 bona fide, 1 spoof
+<span class="lbl">m<sub>0</sub> = 0.9, m<sub>1</sub> = 0.2, α = 20: bona fide is penalised until c &gt; 0.9, spoof until c &lt; 0.2</span>
+</div>
+
+<p>A bona fide embedding at c = 0.95 costs 0.313; at c = 0.5 it costs 8.0. A spoof at c = 0.1 costs 0.127; at c = 0.5, 6.0. The
+asymmetric margins make the bona fide cluster tight (inside a cone of cosine 0.9) and leave the spoof region wide. The cosine c
+itself is the detection score.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · losses">
+  <div class="qitem" data-answer="1">
+    <div class="qq">Logits (spoof, bona) = (0.3, 2.3). What is p<sub>bona</sub>, and what score would you report?</div>
+    <div class="opts"><div class="opt">0.5; 2.3</div><div class="opt">σ(2.0) = 0.881; the difference 2.0 (or p<sub>bona</sub>, which ranks trials identically)</div><div class="opt">2.3/2.6; 0.88</div><div class="opt">0.3; 0.3</div></div>
+    <div class="expl"><b>Answer.</b> Only z<sub>bona</sub> − z<sub>spoof</sub> = 2.0 matters: σ(2) = 0.881. Any monotone function of it gives the same EER; the raw bona logit alone does not (it ignores z<sub>spoof</sub>), though in practice many codebases report it.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">With CrossEntropyLoss(weight=[0.1, 0.9]) and a batch of 1 bona fide and 19 spoofs, what share of the loss do the 19 spoofs carry, if every trial has the same NLL?</div>
+    <div class="opts"><div class="opt">95%</div><div class="opt">10%</div><div class="opt">50%</div><div class="opt">About 68%: 1.9/(1.9 + 0.9)</div></div>
+    <div class="expl"><b>Answer.</b> Weighted shares: spoofs 19 × 0.1 = 1.9, bona fide 0.9; 1.9/2.8 = 67.9%. The weights roughly equalise the classes at the dataset's 1 : 8.8 ratio, not make bona fide dominate every batch.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why does one-class softmax use a large margin for bona fide (m<sub>0</sub> = 0.9) and a small one for spoof (m<sub>1</sub> = 0.2)?</div>
+    <div class="opts"><div class="opt">To force genuine speech into a compact region while only requiring spoofs to be outside it, which suits an open, growing set of attacks</div><div class="opt">Because there are fewer bona fide samples</div><div class="opt">To calibrate the scores</div><div class="opt">The margins are symmetric in practice</div></div>
+    <div class="expl"><b>Answer.</b> The asymmetry encodes "one known class versus everything else". Class imbalance is handled by weighting, not margins; calibration is separate (Chapter 22).</div>
+  </div>
+</div>
+
+<h2>10.5 · Optimisers and learning rates</h2>
+
+<p>Adam keeps two running averages per parameter, so the optimiser state is twice the model's size:</p>
+
+<div class="mathblock">
+m<sub>t</sub> = β<sub>1</sub> m<sub>t−1</sub> + (1 − β<sub>1</sub>) g<sub>t</sub>,&nbsp; v<sub>t</sub> = β<sub>2</sub> v<sub>t−1</sub> + (1 − β<sub>2</sub>) g<sub>t</sub><sup>2</sup>,&nbsp; θ<sub>t</sub> = θ<sub>t−1</sub> − η · <span class="frac"><span class="n">m<sub>t</sub>/(1 − β<sub>1</sub><sup>t</sup>)</span><span class="d">√(v<sub>t</sub>/(1 − β<sub>2</sub><sup>t</sup>)) + ε</span></span> − η λ θ<sub>t−1</sub>
+<span class="lbl">state per parameter: m and v. The last term is AdamW's decoupled weight decay; Adam with weight_decay adds λθ to g instead</span>
+</div>
+
+<p>Because the update is roughly η · sign-like (m/√v ≈ ±1 for a consistent gradient), the learning rate is approximately the step
+size per parameter. That is why fine-tuning recipes are so conservative:</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>system</th><th>optimiser</th><th>learning rate</th><th>other</th></tr></thead>
+<tbody>
+<tr><td>AASIST (from scratch, 297K params)</td><td>Adam, β (0.9, 0.999), wd 10<sup>−4</sup></td><td>10<sup>−4</sup> cosine to 5 × 10<sup>−6</sup></td><td>batch 24, 100 epochs</td></tr>
+<tr><td>SSL-AASIST, XLSR-Conformer, TCM, XLSR-Mamba (fine-tune 300M)</td><td>Adam, wd 10<sup>−4</sup></td><td>10<sup>−6</sup> constant</td><td>batch 14–20; top-5 checkpoint averaging (TCM, XLSR-Mamba)</td></tr>
+<tr><td>XLSR-MamBo</td><td>AdamW, β (0.9, 0.95), wd 0.05</td><td>10<sup>−5</sup>, 10% warm-up then cosine</td><td>bf16, focal loss, batch 32, ≤ 20 epochs</td></tr>
+<tr><td>MHFA (speaker verification)</td><td>Adam</td><td>back end 10<sup>−3</sup>; encoder lower, decaying per layer</td><td>layer-wise LR decay, L2 pull to the pre-trained weights</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">From the AASIST config, the SSL_Anti-spoofing and tcm_add code defaults, and the XLSR-MamBo, XLSR-Mamba and MHFA papers.</p>
+
+<p>At 10<sup>−6</sup>, each step moves a weight by about a millionth: the pre-trained encoder is nudged, not rewritten. A learning rate
+of 10<sup>−3</sup> on the encoder would erase in a few hundred steps what 436,000 hours of pre-training built, and the 25,380 training
+clips could not rebuild it. Chapter 16 refines this with per-layer rates and frozen sub-modules.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · optimisation">
+  <div class="qitem" data-answer="2">
+    <div class="qq">Fine-tuning a 315M-parameter encoder with AdamW in fp32: how much memory do parameters, gradients and optimiser state take, ignoring activations?</div>
+    <div class="opts"><div class="opt">1.26 GB</div><div class="opt">2.5 GB</div><div class="opt">About 5 GB: 4 copies × 315M × 4 bytes</div><div class="opt">20 GB</div></div>
+    <div class="expl"><b>Answer.</b> Parameters, gradients, m and v: 4 × 315 × 10<sup>6</sup> × 4 bytes = 5.04 GB. 1.26 GB is the parameters alone. Activations for a 201-frame, 24-layer forward pass come on top (Chapter 16).</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">What is the difference between Adam with weight_decay and AdamW?</div>
+    <div class="opts"><div class="opt">None</div><div class="opt">Adam adds λθ to the gradient, so the decay is rescaled by 1/√v like any gradient; AdamW subtracts ηλθ directly, so every weight decays at the same relative rate</div><div class="opt">AdamW has no momentum</div><div class="opt">Adam cannot use weight decay</div></div>
+    <div class="expl"><b>Answer.</b> Coupled L2 decay is weak for parameters with large gradient variance and strong for others; decoupled decay (Loshchilov and Hutter) is uniform. Both have momentum.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why do several XLSR recipes average the weights of the top-5 checkpoints instead of taking the best one?</div>
+    <div class="opts"><div class="opt">To save disk space</div><div class="opt">Because validation loss is always wrong</div><div class="opt">To speed up inference</div><div class="opt">Nearby checkpoints of one fine-tuning run lie in the same basin; their average is usually flatter and more robust under domain shift than any single one, and reduces checkpoint-to-checkpoint variance</div></div>
+    <div class="expl"><b>Answer.</b> Weight averaging is a cheap ensemble. The XLSR-MamBo paper documents exactly the problem it addresses: large EER differences between the top-5 checkpoints on unseen generators.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Conv/BN want <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="feat">C</b>, <b data-axis="time">T</b>)</span>; Linear/LN/attention/SSM want <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span>. Test with T ≠ D.</li>
+<li>BatchNorm has state (running mean and var, momentum 0.1) and two modes. LayerNorm, RMSNorm, GroupNorm do not.</li>
+<li>2-class softmax = sigmoid of the logit difference, the score. Weighted CE [0.1, 0.9] balances 1 : 8.8 data; focal loss suppresses easy examples; OC-softmax compacts bona fide.</li>
+<li>Adam's state is 2× the model. Fine-tune encoders at 10<sup>−6</sup>–10<sup>−5</sup>; average top checkpoints.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">10.1</span><span class="ti">BatchNorm by hand</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement BatchNorm1d forward in numpy for (B, C, T) with explicit running-statistics state, train and eval modes. Match
+<code>torch.nn.BatchNorm1d</code> (including the unbiased running variance) over 5 training steps and one eval step.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Normalise with the biased batch variance; update running_var with the unbiased one (× n/(n − 1), n = B·T). After 5 steps the running buffers
+and the eval output match torch to 10<sup>−6</sup>. Forgetting the unbiased correction is the usual mismatch.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">10.2</span><span class="ti">Prove the softmax-sigmoid identity</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Show that the gradient of 2-class softmax cross-entropy with respect to (z<sub>0</sub>, z<sub>1</sub>) is (p − y) for one-hot y, and that it only
+depends on z<sub>1</sub> − z<sub>0</sub>.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>∂ℒ/∂z<sub>k</sub> = p<sub>k</sub> − y<sub>k</sub>. With p<sub>1</sub> = σ(z<sub>1</sub> − z<sub>0</sub>) and p<sub>0</sub> = 1 − p<sub>1</sub>, the gradient is (−(σ − y<sub>1</sub>), σ − y<sub>1</sub>): equal and opposite, a
+function of the difference only. Adding a constant to both logits changes nothing.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">10.3</span><span class="ti">Predict, then measure: focal loss on imbalanced data</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Train logistic regression on 1-D Gaussian data with 1 : 9 imbalance (d′ = 2) with CE, weighted CE [0.1, 0.9] (class 1 the rare one), and
+focal loss γ = 2. Predict which gives the lowest test EER and which the best calibrated scores; then measure EER and Cllr.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>With one feature all three learn nearly the same ranking, so EER barely changes (it is ranking-only). Calibration differs: weighted CE and focal loss
+shift and flatten the logits, so Cllr on the natural prior gets worse unless you recalibrate. Losses matter for ranking only when the model has
+capacity to spend differently, which is the deep-network case.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">10.4</span><span class="ti">Count a projection head</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Count parameters: Linear(1024, 128); LayerNorm(128); Linear(128, 2); BatchNorm2d(1); and the TCM paper's projection Linear(1024, 144).</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>131,200; 256; 258; 2 trainable (+3 buffers); 147,600. The projection from the SSL width is the largest single matrix in most backends.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">10.5</span><span class="ti">Learning-rate arithmetic</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>A weight of magnitude 0.02 is fine-tuned with Adam at η = 10<sup>−6</sup> for 7 epochs of 25,380 clips at batch 20, and the gradient sign is
+consistent. Roughly how far can it move? Compare with η = 10<sup>−4</sup>.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Steps: 7 × 25,380/20 = 8,883. Max drift ≈ 8,883 × 10<sup>−6</sup> = 0.0089, under half the weight's magnitude. At 10<sup>−4</sup>: 0.89, 44× the weight: the
+pre-trained value is irrelevant after one epoch. Real gradients flip sign, so actual drift is much smaller, but the ratio stands.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>S. Ioffe and C. Szegedy, "Batch normalization", ICML 2015 · J. L. Ba, J. R. Kiros and G. E. Hinton, "Layer normalization", 2016 · B. Zhang and R. Sennrich, "Root mean square layer normalization", NeurIPS 2019.</li>
+<li>D. Hendrycks and K. Gimpel, "Gaussian error linear units (GELUs)", 2016 · G. Klambauer et al., "Self-normalizing neural networks" (SELU), NeurIPS 2017.</li>
+<li>T.-Y. Lin et al., "Focal loss for dense object detection", ICCV 2017.</li>
+<li>Y. Zhang, F. Jiang and Z. Duan, "One-class learning towards synthetic voice spoofing detection", <i>IEEE Signal Processing Letters</i> 28, 2021.</li>
+<li>D. P. Kingma and J. Ba, "Adam", ICLR 2015 · I. Loshchilov and F. Hutter, "Decoupled weight decay regularization" (AdamW), ICLR 2019.</li>
+<li>Reference code: <code>vdd/models.py</code> (layer_norm, batch_norm_train, weighted_ce, focal_loss, linear_params) · tests: <code>tests/test_vdd.py</code> (test_ch10_losses).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("10");</script>
+</body>
+</html>
