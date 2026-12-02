@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 6 — LFCC, CQT, CQCC and Countermeasure Features</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>6 · LFCC, CQT, CQCC and Countermeasure Features</h1>
+<p class="lead">Before self-supervised encoders, spoofing detection was a feature-engineering problem, and the
+winning features were the ones that kept what MFCC throws away. Linear-frequency cepstra keep the high band at full
+resolution. Constant-Q cepstra use a transform whose frequency resolution is geometric, fine at the bottom and
+coarse at the top, but whose time resolution is the reverse. Phase features keep what every magnitude feature
+discards. This chapter builds each from the parts of Chapters 3–5, with the exact configurations of the ASVspoof
+baselines, and explains what each sees that mel cannot.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch05-mel-mfcc.html">Ch&nbsp;05</a> &mdash; filterbank → log → DCT<br><a href="ch04-stft.html">Ch&nbsp;04</a> &mdash; the time-frequency trade-off<div class="sep"></div><span class="k">Leads to</span><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; the LFCC-GMM and CQCC-GMM baselines<br><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; LFCC-LCNN and learnable filterbanks<div class="sep"></div><span class="k">Why this chapter</span>LFCC and CQCC are still the official baselines, and the reasons they beat MFCC are the reasons learned front ends work.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">LFCC is MFCC with the mel triangles replaced by equally spaced ones: 20 filters 381 Hz apart
+give the 4–8 kHz band as many filters as the 0–4 kHz band, and that band is where many synthesis artifacts sit. The
+constant-Q transform spaces bins geometrically, f<sub>k</sub> = f<sub>min</sub>·2<sup>k/B</sup>, and gives every bin the
+same ratio Q = f/Δf, so each bin's analysis window is Q cycles long: 8.8 s at 15.6 Hz, 17 ms near 8 kHz. CQCC takes
+log|CQT|², <b>resamples the geometric axis to a uniform one</b> (so the DCT's assumption of evenly spaced samples holds),
+then applies a DCT. With B = 96 bins per octave over 9 octaves, the ASVspoof 2019 CQCC baseline has 864 bins per
+frame before resampling. On ASVspoof 2019 LA evaluation the GMM baselines reach 8.09% EER (LFCC) and 9.57% (CQCC),
+with each feature winning on different attacks. Phase features such as modified group delay carry information that
+all magnitude features discard.</p>
+</div>
+
+<h2>6.1 · Where the evidence is: sub-band analysis</h2>
+
+<p>Many studies split the spectrum into sub-bands, trained a detector on each band alone, and asked which band
+separates bona fide from spoofed speech best. The repeated finding (for example Sriskandaraja et al. 2016 and
+Yang, Das and Li 2020, cited by the TCM paper as evidence that "artifact details can be located in specific regions")
+is that the highest band, roughly 4–8 kHz at 16 kHz sampling, is disproportionately informative, along with the
+very lowest band. Physical reasons are easy to list:</p>
+<ul>
+<li><b>Neural vocoders</b> upsample from frame rate to sample rate with transposed convolutions or interpolation, which
+create periodic patterns and imaging near multiples of the frame rate, most visible where speech energy is low:
+the high band (Chapter 8).</li>
+<li><b>Acoustic models</b> predict 80 log-mels, which represent 4–8 kHz with about 19 wide bands (Chapter 5); fine
+structure there is never supervised.</li>
+<li><b>Fricatives and breath noise</b> live up there and are noise-like, which generators reproduce statistically, not
+exactly.</li>
+<li>At the bottom, the <b>sub-100 Hz region</b> carries microphone, room and pipeline signatures (DC handling, high-pass
+filters) that differ between real recordings and generated audio.</li>
+</ul>
+<p>So a good countermeasure feature needs resolution at both ends of the spectrum, the opposite of mel's
+emphasis.</p>
+
+<h2>6.2 · LFCC: the mel pipeline with linear filters</h2>
+
+<p>Replace the mel-spaced triangle edges with equally spaced ones and keep everything else:</p>
+
+<pre><code>def lfcc(x, n_filt=20, n_ceps=20, win_length=320, hop=160, n_fft=512):   # vdd/dsp.py
+    P = np.abs(stft(x, n_fft, hop, win_length, window="hamming")) ** 2    # (257, T)
+    edges = np.linspace(0, 8000, n_filt + 2)                              # 22 edges, 380.95 Hz apart
+    E = triangular_filterbank(edges, n_fft, 16000) @ P                    # (20, 257) @ (257, T) -> (20, T)
+    return (dct2_ortho(n_filt) @ np.log(E + 1e-10))[:n_ceps]              # (20, T)</code></pre>
+
+<div class="tw">
+<table>
+<thead><tr><th>ASVspoof LFCC configuration</th><th class="num">window / shift</th><th class="num">FFT</th><th class="num">filters</th><th>coefficients</th></tr></thead>
+<tbody>
+<tr><td>2019 baseline B02 (LFCC-GMM)</td><td class="num">20 ms Hamming / 10 ms</td><td class="num">512</td><td class="num">20 linear</td><td>19 + 0th, plus Δ and ΔΔ: 60 per frame</td></tr>
+<tr><td>2021 baseline B2 (LFCC-GMM)</td><td class="num">30 ms / 15 ms</td><td class="num">1024</td><td class="num">70 linear</td><td>19 + energy, Δ, ΔΔ; max frequency 4 kHz for LA and DF</td></tr>
+<tr><td>2021 baseline B3 (LFCC-LCNN)</td><td class="num">20 ms / 10 ms</td><td class="num">(as LFCC-GMM)</td><td class="num">(as LFCC-GMM)</td><td>LCNN back end with LSTM and average pooling (Chapter 11)</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">From Wang et al. 2020 (ASVspoof 2019 database paper, §5) and Yamagishi et al. 2021 (ASVspoof 2021 summary, §3).</p>
+
+<div class="example">
+<span class="t">Worked example: mel vs linear, 20 filters each, in the top octave</span>
+<div class="step"><div class="i">1</div><div>Linear: edges every 8000/21 = 380.95 Hz. Filters with centres above 4 kHz: centres at 381·k for k = 11…20, so <b>10</b> of 20 filters.</div></div>
+<div class="step"><div class="i">2</div><div>Mel (HTK), 20 filters: edges every 2840.02/21 = 135.2 mel; the 4 kHz mark is at 2146 mel, edge index 15.9, so only centres k = 16…20 lie above it: <b>5</b> of 20.</div></div>
+<div class="step"><div class="i">3</div><div>Linear spends twice as many filters on 4–8 kHz, each 762 Hz wide (base to base), against mel's top filter of 1,856 Hz. The <b>inverted-mel</b> scale (IMFCC) goes further, flipping mel so that the high band gets the narrow filters; it was among the best-performing hand-crafted features in the comparisons of Sahidullah et al. on ASVspoof 2015.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · LFCC">
+  <div class="qitem" data-answer="1">
+    <div class="qq">The 2019 LFCC baseline frames with a 20 ms window at 16 kHz and n_fft 512. What is the window in samples, and how much zero padding does each frame get?</div>
+    <div class="opts"><div class="opt">200 samples, 312 zeros</div><div class="opt">320 samples, 192 zeros</div><div class="opt">320 samples, no padding</div><div class="opt">400 samples, 112 zeros</div></div>
+    <div class="expl"><b>Answer: 320 and 192.</b> 0.020 × 16,000 = 320 samples, padded to 512. 400 is the 25 ms window; 200 would be 12.5 ms.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">How many values per frame does the 2019 LFCC front end produce, and in what layout would a GMM back end consume them for a 4 s clip?</div>
+    <div class="opts"><div class="opt">20 per frame; (20,)</div><div class="opt">60 per frame; (60,) after averaging</div><div class="opt">39 per frame; (T, 39)</div><div class="opt">60 per frame; (T, 60) with T ≈ 400, each frame scored and log-likelihoods averaged</div></div>
+    <div class="expl"><b>Answer.</b> 20 static (19 + 0th) + 20 Δ + 20 ΔΔ = 60. A GMM scores each frame and averages the per-frame log-likelihood ratio, so the input is the whole (T, 60) sequence; T is about 400 at a 10 ms shift. 39 is the MFCC convention.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">The 2021 B2 baseline restricts LFCC to frequencies below 4 kHz for LA and DF. What is the most likely reason?</div>
+    <div class="opts"><div class="opt">The 2021 LA and DF evaluation data pass through telephony and compression codecs, many of which remove or distort content above 4 kHz, so features there would describe the codec, not the attack</div><div class="opt">The high band never carries spoofing evidence</div><div class="opt">To speed up the GMM</div><div class="opt">Because 4 kHz is the Nyquist frequency at 16 kHz</div></div>
+    <div class="expl"><b>Answer.</b> Narrowband telephone codecs cut at about 3.4–4 kHz and lossy codecs reshape the top band; a model trained on clean 2019 data would rely on evidence that is absent or altered at test time. The high band carries evidence on clean data (§6.1). Nyquist at 16 kHz is 8 kHz.</div>
+  </div>
+</div>
+
+<h2>6.3 · The constant-Q transform</h2>
+
+<p>The STFT uses one window for all frequencies, so every bin has the same width in Hz: 31.25 Hz at n_fft 512.
+That is a coarse 25% of the frequency at 125 Hz and a needlessly fine 0.4% at 8 kHz. Musical and auditory analysis
+prefers a resolution that is a <b>constant fraction</b> of the frequency. The constant-Q transform builds that in:</p>
+
+<div class="mathblock">
+f<sub>k</sub> = f<sub>min</sub> · 2<sup>k/B</sup>,&nbsp;&nbsp; Q = <span class="frac"><span class="n">f<sub>k</sub></span><span class="d">f<sub>k+1</sub> − f<sub>k</sub></span></span> = <span class="frac"><span class="n">1</span><span class="d">2<sup>1/B</sup> − 1</span></span>,&nbsp;&nbsp; N<sub>k</sub> = ⌈ Q · f<sub>s</sub> / f<sub>k</sub> ⌉
+<span class="lbl">B bins per octave; every bin's bandwidth is f<sub>k</sub>/Q; its window is N<sub>k</sub> samples, exactly Q cycles of f<sub>k</sub></span>
+</div>
+
+<div class="mathblock">
+X<sup>CQ</sup>[k, t] = <span class="frac"><span class="n">1</span><span class="d">N<sub>k</sub></span></span> <span class="op">Σ</span><sub>n=0</sub><sup>N<sub>k</sub>−1</sup> x[t·hop + n − N<sub>k</sub>/2] · w<sub>k</sub>[n] · e<sup>−j2πQn/N<sub>k</sub></sup>
+<span class="lbl">a DFT-like correlation with one probe per bin, each with its own window length (vdd/dsp.py: cqt_naive)</span>
+</div>
+
+<div class="example">
+<span class="t">Worked example: the ASVspoof 2019 CQCC configuration</span>
+<div class="step"><div class="i">1</div><div>f<sub>max</sub> = 8 kHz, f<sub>min</sub> = f<sub>max</sub>/2<sup>9</sup> = 15.625 Hz (9 octaves), B = 96 bins per octave. Bins: 9 × 96 = <b>864</b>.</div></div>
+<div class="step"><div class="i">2</div><div>Q = 1/(2<sup>1/96</sup> − 1) = <b>138.0</b>. Each bin is 1/138 of its frequency wide: 0.113 Hz at the bottom, 57.6 Hz at the top.</div></div>
+<div class="step"><div class="i">3</div><div>Window lengths: N<sub>0</sub> = ⌈138.0 × 16000/15.625⌉ = <b>141,312 samples = 8.83 s</b> for the lowest bin; the highest bin (7,942 Hz) needs <b>278 samples = 17 ms</b>. The lowest bin's window is longer than most utterances: it integrates the whole clip.</div></div>
+<div class="step"><div class="i">4</div><div>Consequence: CQT time resolution is extremely poor at low frequencies and good at high ones, mirroring its frequency resolution. In practice fast implementations (Schörkhuber and Klapuri's recursive octave-by-octave method) compute it efficiently, but the time-frequency tiling is the same.</div></div>
+</div>
+
+<p>Asserted in <code>test_ch06_cqt</code>, which also runs the naive CQT on a 440 Hz tone with f<sub>min</sub> = 110 Hz and
+B = 12: the peak is at bin 24, two octaves up (110 · 2<sup>24/12</sup> = 440 Hz), in a (63, 16) output.</p>
+
+<h2>6.4 · CQCC: why the resampling step exists</h2>
+
+<p>The cepstrum is a DCT over the frequency axis, and a DCT assumes its inputs are samples at <b>equal spacing</b>.
+CQT bins are geometrically spaced, so applying the DCT directly would treat a 0.1 Hz step at the bottom and a 57 Hz
+step at the top as the same distance, warping every "ripple frequency" the cepstrum measures. CQCC therefore inserts
+one step (Todisco, Delgado and Evans 2016, 2017):</p>
+
+<ol>
+<li>Compute the CQT power, |X<sup>CQ</sup>[k, t]|², shape <span class="shp">(<b data-axis="headdim">M</b>, <b data-axis="time">T</b>)</span> with M = 864.</li>
+<li>Take the log.</li>
+<li><b>Uniformly resample</b> each frame along frequency: interpolate the log power onto an evenly spaced grid. The 2019
+baseline uses a sampling period of 16 (a parameter of the reference implementation that sets the uniform grid's density
+relative to the first octave). The new frequency axis has U points.</li>
+<li>DCT, keep the first coefficients: the 2019 baseline uses 29 + 0th static coefficients with Δ and ΔΔ: 90 per frame.</li>
+</ol>
+
+<pre><code>def cqcc(x, fs, fmin, fmax, B, hop, n_ceps=20, d_per_octave=16):         # vdd/dsp.py, simplified
+    L = np.log(np.abs(cqt_naive(x, fs, fmin, fmax, B, hop))**2 + 1e-10)   # (M, T) geometric axis
+    fk = cqt_params(fmin, fmax, B, fs)["fk"]                              # (M,) bin centres in Hz
+    grid = np.arange(fk[0], fk[-1], fmin / d_per_octave)                  # (U,) uniform Hz grid
+    U = np.stack([np.interp(grid, fk, L[:, t]) for t in range(L.shape[1])], axis=1)   # (U, T)
+    return (dct2_ortho(len(grid)) @ U)[:n_ceps]                           # (n_ceps, T)</code></pre>
+
+<div class="box warn">
+<span class="t">This is a teaching version</span>
+<p style="margin-bottom:0">The reference CQCC (MATLAB, by Todisco et al.) resamples with a specific decimation scheme
+that keeps the low octaves dense and is far more efficient; the simplified grid above illustrates the step but its
+coefficients are not numerically identical. For experiments, use a maintained CQCC implementation and record its
+parameters; for understanding, the four steps above are the whole idea.</p>
+</div>
+
+<h3>What the baselines achieved</h3>
+
+<div class="tw">
+<table>
+<thead><tr><th>ASVspoof 2019 LA, evaluation set</th><th class="num">min t-DCF</th><th class="num">EER (%)</th></tr></thead>
+<tbody>
+<tr><td>B1: CQCC-GMM</td><td class="num">0.2366</td><td class="num">9.57</td></tr>
+<tr><td>B2: LFCC-GMM</td><td class="num">0.2116</td><td class="num">8.09</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Pooled over all evaluation attacks, as reported by Tak et al. 2021 (RawNet2 paper, Table 2) for the official baselines. The
+database paper notes that CQCC was better on most attacks and LFCC on others (for example A09, A13, A14 and A18), so the
+two are complementary, which is why fusing them helped.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · CQT and CQCC">
+  <div class="qitem" data-answer="2">
+    <div class="qq">With B = 48 bins per octave, what is Q, and how long (in ms at 16 kHz) is the window of a bin at 1 kHz?</div>
+    <div class="opts"><div class="opt">Q = 48; 48 ms</div><div class="opt">Q = 138; 138 ms</div><div class="opt">Q ≈ 68.75; ≈ 68.8 ms</div><div class="opt">Q ≈ 68.75; ≈ 4.3 ms</div></div>
+    <div class="expl"><b>Answer.</b> Q = 1/(2<sup>1/48</sup> − 1) = 68.75. N = Q·f<sub>s</sub>/f = 68.75 × 16 = 1,100 samples = 68.75 ms: a window of exactly Q cycles of 1 kHz is Q ms long. Q = 138 is for B = 96. Q ≈ B/ln 2 for large B, not B.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">Why does CQCC resample the CQT to a uniform frequency grid before the DCT?</div>
+    <div class="opts"><div class="opt">To reduce the number of bins</div><div class="opt">The DCT treats its inputs as equally spaced samples; on a geometric axis the cepstral "ripple frequencies" would be distorted</div><div class="opt">To remove the low frequencies</div><div class="opt">To make the transform invertible</div></div>
+    <div class="expl"><b>Answer.</b> The cepstrum's meaning (ripple per unit frequency) needs a uniform axis. The resampling can increase or decrease the number of points; it does not remove frequencies or concern invertibility.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">A 4 s utterance is analysed with the 2019 CQCC settings. What do the lowest bins measure?</div>
+    <div class="opts"><div class="opt">Fine pitch changes every 10 ms</div><div class="opt">Nothing; their windows do not fit and they are skipped</div><div class="opt">Formant transitions</div><div class="opt">Something close to a long-term average spectrum: their windows (up to 8.8 s) span the whole clip, padded</div></div>
+    <div class="expl"><b>Answer.</b> A 141,312-sample window over a 64,600-sample clip integrates everything (with padding), so the lowest bins change little from frame to frame. Implementations compute them anyway. This is the price of constant Q: the low end trades away time resolution.</div>
+  </div>
+</div>
+
+<h2>6.5 · Phase features</h2>
+
+<p>All of the above discard phase. Two phase-derived features recur in the anti-spoofing literature:</p>
+
+<ul>
+<li><b>Group delay</b>, τ(ω) = −d∠X/dω (Chapter 2), computed without unwrapping through the identity
+τ(ω) = (X<sub>R</sub>Y<sub>R</sub> + X<sub>I</sub>Y<sub>I</sub>) / |X|², where Y is the DFT of n·x[n]. Raw group delay
+is spiky wherever |X| is near zero, so the <b>modified group delay</b> (MGD) replaces |X|² by a cepstrally smoothed
+spectrum raised to a power and compresses the result with exponents (commonly written α and γ). MGD-based features were
+used in several of the strongest ASVspoof 2015 systems.</li>
+<li><b>Instantaneous frequency</b> and <b>relative phase shift</b>: per-bin phase advance between frames, compared with
+what the bin's centre frequency predicts (Chapter 1's product trick). Vocoders that reconstruct phase heuristically
+leave inconsistencies here.</li>
+</ul>
+
+<pre><code>def group_delay(frame):                                    # (n_fft,) windowed frame -> (K,)
+    n = np.arange(len(frame))
+    X, Y = np.fft.rfft(frame), np.fft.rfft(n * frame)      # (K,) each
+    return (X.real * Y.real + X.imag * Y.imag) / (np.abs(X)**2 + 1e-10)   # in samples</code></pre>
+
+<h2>6.6 · From hand-crafted to learned</h2>
+
+<p>Every feature in this chapter is a fixed linear transform (STFT or CQT), a fixed non-linearity (|·|², log), and
+another fixed linear transform (filterbank, DCT). A convolutional network on the raw waveform can learn the first
+linear transform (SincNet constrains it to band-passes with learned edges; RawNet2 and AASIST use 70 sinc filters;
+Chapter 11), and everything after it. The 2021 challenge showed the consequence: the RawNet2 baseline B4, a raw-waveform
+model, and then wav2vec 2.0-based systems overtook every hand-crafted front end, especially on unseen attacks. The
+hand-crafted features remain useful as baselines, for fusion, for explaining what a model attends to, and as
+inexpensive detectors where a 300M-parameter encoder is not an option.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · phase and learned front ends">
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why is raw group delay unusable without modification?</div>
+    <div class="opts"><div class="opt">It divides by |X|², which is near zero between harmonics and at spectral nulls, producing huge spikes</div><div class="opt">It requires phase unwrapping</div><div class="opt">It is always constant</div><div class="opt">It is complex-valued</div></div>
+    <div class="expl"><b>Answer.</b> The X/Y formula avoids unwrapping but divides by |X|². MGD replaces that denominator with a smoothed spectrum. Group delay is real and is constant only for linear-phase systems.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">LFCC = DCT(log(F @ |STFT|²)). Which parts could a learned raw-waveform front end replace with trainable parameters?</div>
+    <div class="opts"><div class="opt">Only the DCT</div><div class="opt">Only the filterbank F</div><div class="opt">The STFT analysis filters, the band integration and the final linear map; even the non-linearity can be learned</div><div class="opt">None; the STFT must stay fixed</div></div>
+    <div class="expl"><b>Answer.</b> An STFT is itself a bank of complex band-pass filters (one per bin), which a Conv1d can implement and learn; F and the DCT are linear maps; |·|² and log can be replaced by learned activations. SincNet keeps some structure as an inductive bias.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">CQCC beats LFCC on most ASVspoof 2019 attacks but loses on a few. What does a fused system exploit?</div>
+    <div class="opts"><div class="opt">Their identical errors</div><div class="opt">Errors that are not perfectly correlated: when one feature fails on an attack, the other often succeeds</div><div class="opt">The larger feature dimension</div><div class="opt">GMM averaging</div></div>
+    <div class="expl"><b>Answer.</b> Fusion helps exactly when errors are complementary (Chapter 22 shows how to fuse scores with logistic regression). Identical errors give no gain; dimension and GMM details are beside the point.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Evidence concentrates at the spectral extremes; features need resolution there. Linear (LFCC) and inverted-mel (IMFCC) filterbanks provide it.</li>
+<li>CQT: f<sub>k</sub> = f<sub>min</sub>2<sup>k/B</sup>, Q = 1/(2<sup>1/B</sup> − 1), window Q cycles long. B = 96, 9 octaves: 864 bins, Q = 138, windows from 8.83 s down to 17 ms.</li>
+<li>CQCC = log|CQT|² → uniform resampling → DCT; the resampling makes the cepstrum meaningful.</li>
+<li>ASVspoof 2019 LA eval: LFCC-GMM 8.09% EER, CQCC-GMM 9.57%, complementary per attack. Phase features see what both discard.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">6.1</span><span class="ti">Build the 2019 LFCC front end</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement the B02 configuration exactly (20 ms Hamming, 10 ms shift, 512-point FFT, 20 linear filters, 19 + 0th
+coefficients, Δ and ΔΔ over ±2 frames). Output shape for a 64,600-sample clip with center=False?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>T = 1 + ⌊(64,600 − 320)/160⌋ = 1 + 401 = 402 frames; output (60, 402). Use <code>lfcc(..., win_length=320, n_ceps=20)</code>, then
+<code>np.vstack([c, deltas(c), deltas(deltas(c))])</code>.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">6.2</span><span class="ti">Sub-band detector</span><span class="lvl">exploration</span></div>
+<div class="eb"><p>If you have ASVspoof 2019 LA: train a small logistic regression on mean log-power in each of 8 equal 1 kHz bands (one model per band,
+8 features each from that band's bins). Report dev EER per band. Predict the ranking first.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The top band (7–8 kHz) and the bottom band are typically among the most discriminative, mid bands (1–4 kHz, where most phonetic
+energy is) among the least. Expect large differences across attacks; compute per-attack EERs too.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">6.3</span><span class="ti">CQT resolution table</span><span class="lvl">essential</span></div>
+<div class="eb"><p>For B = 96 and f<sub>min</sub> = 15.625 Hz at 16 kHz, compute bandwidth (Hz) and window (ms) at 100 Hz, 1 kHz and 6 kHz. Compare
+with an STFT at n_fft 512 and win 400.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Bandwidth f/Q = f/138: 0.72, 7.2, 43.5 Hz. Window Q/f: 1.38 s, 138 ms, 23 ms. The STFT: 31.25 Hz spacing (≈ 80 Hz Hann main-lobe
+half-width) and 25 ms everywhere. CQT is 40× finer in frequency at 100 Hz and comparable to the STFT at 6 kHz.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">6.4</span><span class="ti">Group delay of a resonator</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Apply <code>group_delay</code> to a frame of the synthetic vowel from Chapter 7 (formants 700, 1220, 2600 Hz). Predict where the peaks
+are, then plot raw and smoothed (|X|² replaced by a 13-coefficient cepstrally smoothed spectrum) versions.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Peaks at the formants (the IIR resonances of Chapter 2 have large group delay there), but the raw version is dominated by spikes between
+harmonics where |X| ≈ 0. The smoothed version shows three clear bumps: that smoothing is the "modified" in MGD.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">6.5</span><span class="ti">Cost of a naive CQT</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>Count multiply-adds for <code>cqt_naive</code> with the 2019 configuration on a 4 s clip at hop 160 (sum N<sub>k</sub> over all 864 bins, times frames).
+Why do real implementations not do this?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Σ N<sub>k</sub> ≈ Q·f<sub>s</sub>·Σ 1/f<sub>k</sub> ≈ Q·f<sub>s</sub>·B/(f<sub>min</sub> ln 2) ≈ 138 × 16000 × 96/(15.625 × 0.693) ≈ 1.96 × 10<sup>7</sup> per frame (exact sum: 19,604,249), × 404 frames
+≈ 7.9 × 10<sup>9</sup> complex MACs: thousands of times an STFT. Fast CQTs process one octave at a time with FFT-based kernels and decimate
+the signal by 2 between octaves, so low octaves are computed at a low sample rate.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>M. Todisco, H. Delgado and N. Evans, "Constant Q cepstral coefficients: a spoofing countermeasure for automatic speaker verification", <i>Computer Speech &amp; Language</i> 45, 2017 (and Odyssey 2016).</li>
+<li>J. C. Brown, "Calculation of a constant Q spectral transform", <i>JASA</i> 89(1), 1991 · C. Schörkhuber and A. Klapuri, "Constant-Q transform toolbox for music processing", SMC 2010.</li>
+<li>X. Wang et al., "ASVspoof 2019: a large-scale public database of synthesized, converted and replayed speech", <i>Computer Speech &amp; Language</i> 64, 2020, <a href="https://arxiv.org/abs/1911.01601">arXiv:1911.01601</a> (baseline configurations).</li>
+<li>J. Yamagishi et al., "ASVspoof 2021: accelerating progress in spoofed and deepfake speech detection", <a href="https://arxiv.org/abs/2109.00537">arXiv:2109.00537</a> (2021 baselines).</li>
+<li>H. Tak et al., "End-to-end anti-spoofing with RawNet2", ICASSP 2021, <a href="https://arxiv.org/abs/2011.01108">arXiv:2011.01108</a> (baseline numbers, sub-band sinc filters).</li>
+<li>J. Yang, R. K. Das and H. Li, "Significance of subband features for synthetic speech detection", <i>IEEE TIFS</i> 15, 2020 · K. Sriskandaraja et al., "Investigation of sub-band discriminative information between spoofed and genuine speech", Interspeech 2016.</li>
+<li>H. A. Murthy and B. Yegnanarayana, "Group delay functions and its applications in speech technology", <i>Sādhanā</i> 36(5), 2011 (MGD).</li>
+<li>Reference code: <code>vdd/dsp.py</code> (linear_filterbank, lfcc, cqt_params, cqt_naive, cqcc) · tests: <code>tests/test_vdd.py</code> (test_ch06_cqt).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("06");</script>
+</body>
+</html>

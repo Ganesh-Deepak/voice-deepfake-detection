@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 5 — Mel Filterbanks, Log-Mel and MFCC</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>5 · Mel Filterbanks, Log-Mel and MFCC</h1>
+<p class="lead">A 257-bin power spectrum every 10 ms is a lot of numbers, most of them redundant for describing
+speech. The mel pipeline compresses it in three steps, each motivated by hearing or by statistics: sum the bins
+into a few dozen bands spaced like the ear's frequency resolution, take a log so that loudness becomes additive and
+the source-filter product becomes a sum, then decorrelate the bands with a cosine transform. This chapter derives
+each step, gives the exact matrix shapes, and explains why the same pipeline that made MFCC the standard for speech
+recognition is a <i>poor</i> choice for detecting fakes.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch04-stft.html">Ch&nbsp;04</a> &mdash; the (K, T) power spectrogram<br><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; log turns products into sums<div class="sep"></div><span class="k">Leads to</span><a href="ch06-lfcc-cqcc.html">Ch&nbsp;06</a> &mdash; the same pipeline with linear and constant-Q bands<br><a href="ch15-hubert-wavlm.html">Ch&nbsp;15</a> &mdash; HuBERT's first targets are k-means clusters of 39-d MFCC<div class="sep"></div><span class="k">Why this chapter</span>Log-mel is the input of most TTS models and vocoders, so it is the representation the attacker optimises. Knowing what it discards tells you where fakes are free to be wrong.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">The mel scale, m = 2595 log<sub>10</sub>(1 + f/700), is roughly linear below 1 kHz and
+logarithmic above, matching how pitch distance is perceived. A mel filterbank is a matrix F of shape (M, K) whose
+rows are triangles equally spaced in mel; F @ |S|² turns (K, T) into (M, T) band energies, for example (80, 101)
+for one second. The log compresses a 60 dB dynamic range into a 14-unit range of natural log and turns the
+product of excitation and vocal-tract spectra into a sum. A DCT-II across the M bands decorrelates them, and
+keeping the first 13 coefficients keeps the smooth spectral envelope (the vocal tract) and discards the fine
+harmonic structure (the pitch): those are the MFCCs, usually extended with Δ and ΔΔ to 39 per frame. Mel spacing
+gives the 4–8 kHz region only a handful of wide filters, so artifacts that live there are averaged away, which is
+why anti-spoofing moved to linear and constant-Q features.</p>
+</div>
+
+<h2>5.1 · The mel scale</h2>
+
+<p>Listeners judge pitch distances unevenly: the step from 100 to 200 Hz sounds about as large as the step from 1,000
+to roughly 1,300 Hz, not as large as 1,000 to 1,100 Hz. The <b>mel</b> scale was fitted to such judgements. The form
+used in HTK, Kaldi, torchaudio's default and this course is</p>
+
+<div class="mathblock">
+m(f) = 2595 · log<sub>10</sub>(1 + f / 700)&nbsp;&nbsp;&nbsp;&nbsp; f(m) = 700 · (10<sup>m/2595</sup> − 1)
+<span class="lbl">m(700) = 781.17 · m(1000) = 1000.0 · m(4000) = 2146.06 · m(8000) = 2840.02 (test_ch05_mel)</span>
+</div>
+
+<p>The constants are chosen so that 1,000 Hz is 1,000 mel. Below about 700 Hz the curve is close to linear, above it
+close to logarithmic: the top octave, 4 to 8 kHz, occupies only 2840 − 2146 = 694 mel, a quarter of the scale, though
+it is half of the Hz range.</p>
+
+<div class="box gotcha">
+<span class="t">There are two mel scales</span>
+<p style="margin-bottom:0">librosa's default (<code>htk=False</code>) is the <b>Slaney</b> scale: exactly linear below
+1 kHz (3 mel per 200 Hz) and logarithmic above, in different units (1,000 Hz = 15 mel). Its filter <i>positions</i> are
+close to HTK's but not identical, and librosa also normalises each filter to unit area by default (<code>norm="slaney"</code>),
+while HTK filters have unit peak. Features computed with one convention are not interchangeable with the other.
+Vocoders trained on librosa log-mels (HiFi-GAN and its descendants) inherit the Slaney convention; check before you
+compare.</p>
+</div>
+
+<h2>5.2 · The filterbank as a matrix</h2>
+
+<p>To build M filters: place M + 2 points equally spaced in mel between f<sub>min</sub> and f<sub>max</sub>,
+convert them back to Hz, and let filter m be a triangle rising from point m to point m + 1 and falling to point m + 2.
+Evaluate each triangle at the K bin frequencies k·f<sub>s</sub>/n_fft:</p>
+
+<div class="mathblock">
+F[m, k] = max(0, min( (f<sub>k</sub> − e<sub>m</sub>)/(e<sub>m+1</sub> − e<sub>m</sub>), (e<sub>m+2</sub> − f<sub>k</sub>)/(e<sub>m+2</sub> − e<sub>m+1</sub>) ))
+<span class="lbl">vdd/dsp.py: triangular_filterbank. F has shape (M, K); each row has peak 1 at its centre e<sub>m+1</sub></span>
+</div>
+
+<pre><code>fb = mel_filterbank(n_mels=80, n_fft=512, fs=16000)   # (M, K) = (80, 257)
+P  = np.abs(stft(x)) ** 2                              # (K, T) = (257, 101) for 1 s
+E  = fb @ P                                            # (M, K) @ (K, T) -> (M, T) = (80, 101)
+logmel = np.log(E + 1e-10)                             # (80, 101)</code></pre>
+
+<p>One matrix multiply. The time axis passes through untouched; the frequency axis shrinks from K = 257 bins
+to M = 80 bands. In a batch, <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="headdim">K</b>, <b data-axis="time">T</b>)</span>
+becomes <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="headdim">M</b>, <b data-axis="time">T</b>)</span>
+via <code>torch.einsum("mk,bkt->bmt", fb, P)</code>.</p>
+
+<div data-viz="melfb"></div>
+
+<div class="example">
+<span class="t">Worked example: how unevenly 80 mel filters cover 0–8 kHz (n_fft 512, 16 kHz)</span>
+<div class="step"><div class="i">1</div><div>Mel spacing: 2840.02 / 81 = 35.06 mel between consecutive edges. First edges in Hz: 0, 22.12, 44.94, 68.48. The first filter spans 0–44.94 Hz: narrower than two FFT bins (31.25 Hz each), so it contains exactly <b>1</b> bin centre.</div></div>
+<div class="step"><div class="i">2</div><div>Last edges: 7475.2, 7733.5, 8000.0 Hz. The last filter spans 524.8 Hz and covers <b>17</b> bin centres.</div></div>
+<div class="step"><div class="i">3</div><div>With 128 mel filters at n_fft 512 one filter falls between two bin centres and contains <b>none</b>: its output is identically 0 and its log is log ε. (Widget: set M = 128.) Always check <code>(fb &gt; 0).sum(1).min() &gt; 0</code>, or use a larger n_fft.</div></div>
+<div class="step"><div class="i">4</div><div>So the 4–8 kHz octave, half the bins (128 of 257), feeds only 19 of the 80 filters (24%), each averaging up to 17 bins. Any artifact narrower than a filter is averaged with its neighbours.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · mel filterbanks">
+  <div class="qitem" data-answer="2">
+    <div class="qq">fb has shape (40, 257), P has shape (8, 257, 301) as (B, K, T). Which expression gives (B, M, T)?</div>
+    <div class="opts"><div class="opt">P @ fb</div><div class="opt">fb @ P.T</div><div class="opt">fb @ P (broadcasting over B)</div><div class="opt">np.dot(P, fb)</div></div>
+    <div class="expl"><b>Answer: fb @ P.</b> matmul broadcasts the leading batch axis: (40, 257) @ (8, 257, 301) → (8, 40, 301). P @ fb would contract T (301) with M (40), a shape error. P.T reverses all three axes. np.dot contracts P's last axis with fb's second-to-last.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why do low mel filters have so few FFT bins?</div>
+    <div class="opts"><div class="opt">Mel spacing is nearly linear and fine below 700 Hz (about 22 Hz per edge at 80 filters), narrower than the 31.25 Hz bin spacing</div><div class="opt">Low frequencies have less energy</div><div class="opt">The STFT window attenuates low frequencies</div><div class="opt">Because of pre-emphasis</div></div>
+    <div class="expl"><b>Answer.</b> The filter widths are set by mel spacing, the bin spacing by n_fft; at the bottom the filters are narrower than a bin. Energy, windowing and pre-emphasis change filter outputs, not how many bins fall inside them.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">A detector uses 80 log-mels. A vocoder leaves a 150 Hz-wide spectral notch at 6.5 kHz. Roughly how much is the filter containing it affected?</div>
+    <div class="opts"><div class="opt">Its output is zero</div><div class="opt">Not at all</div><div class="opt">It is fully preserved in one dedicated band</div><div class="opt">The notch removes only a fraction (roughly a quarter to a third) of a ~400–500 Hz-wide band, so the band energy drops by a dB or two</div></div>
+    <div class="expl"><b>Answer.</b> Filters near 6.5 kHz are about 450 Hz wide at 80 bands; a 150 Hz notch removes a fraction of that band's energy, a small dip that is easy to mistake for natural variation. Linear-frequency features (Chapter 6) give it a narrower filter of its own.</div>
+  </div>
+</div>
+
+<h2>5.3 · The log: loudness and the source-filter split</h2>
+
+<p>Two independent reasons put a log after the filterbank.</p>
+<ol>
+<li><b>Dynamic range.</b> Band energies of speech span 60 dB and more between loud vowels and quiet fricatives, a factor
+of 10<sup>6</sup>. Networks and Gaussian models handle values on a log scale far better: ln(10<sup>6</sup>) ≈ 13.8, a range of
+about 14 units. The ear is also roughly logarithmic in loudness.</li>
+<li><b>Separation.</b> Chapter 7's source-filter model says the spectrum of voiced speech is a product,
+|X(f)| = |G(f)| · |V(f)|: a harmonic source spectrum G (pitch) times a smooth vocal-tract envelope V (phonemes,
+speaker). The log turns it into a <b>sum</b>, log|X| = log|G| + log|V|, which a linear transform can pull apart.
+A gain change also becomes an additive constant, which mean normalisation removes.</li>
+</ol>
+
+<h2>5.4 · The DCT and the cepstrum</h2>
+
+<p>Adjacent mel bands are strongly correlated (filters overlap by half, and spectral envelopes are smooth). The
+<b>discrete cosine transform</b> (type II) re-expresses the M log energies as weights on cosines of increasing
+"ripple frequency" along the frequency axis:</p>
+
+<div class="mathblock">
+c[q] = s<sub>q</sub> <span class="op">Σ</span><sub>m=0</sub><sup>M−1</sup> log E[m] · cos( π q (m + ½) / M ),&nbsp;&nbsp; s<sub>0</sub> = √(1/M), s<sub>q&gt;0</sub> = √(2/M)
+<span class="lbl">orthonormal DCT-II: D Dᵀ = I (dct2_ortho, scipy.fft.dct(..., norm="ortho")). Shape (Q, M) after truncation</span>
+</div>
+
+<p>c[0] is the average log energy (overall level). c[1] measures the tilt from low to high bands. Higher q measure
+faster ripples across frequency. The smooth vocal-tract envelope varies slowly across frequency, so it lives in
+the first dozen coefficients. The pitch harmonics are a fast ripple (one bump every F0 Hz), so they live in high
+coefficients. Keeping q = 0…12 keeps the envelope and drops the pitch: these 13 numbers per frame are the
+<b>mel-frequency cepstral coefficients</b>.</p>
+
+<p>"Cepstrum" (an anagram of spectrum) is the general idea: a spectrum of a log spectrum. Its axis is called
+<b>quefrency</b> and has units of time. In the real cepstrum (IDFT of log|X|, no filterbank), a voice with F0 = 125 Hz
+produces a peak at quefrency 1/F0 = 8 ms = 128 samples; the synthetic vowel of Chapter 7 shows exactly that peak at
+128 samples. The mel filterbank smooths most of the harmonic ripple away before the DCT, which is one reason MFCCs
+are largely pitch-independent.</p>
+
+<pre><code>def mfcc(x, n_mels=40, n_ceps=13):                         # (N,) -> (Q, T)
+    E = mel_filterbank(n_mels, 512, 16000) @ (np.abs(stft(x))**2)   # (40, T)
+    return (dct2_ortho(n_mels) @ np.log(E + 1e-10))[:n_ceps]        # (40, 40) @ (40, T) -> keep (13, T)</code></pre>
+
+<div class="example">
+<span class="t">Worked example: shape of a classic MFCC stack for 1 s</span>
+<div class="step"><div class="i">1</div><div>STFT, 25 ms Hann, hop 10 ms, n_fft 512: (257, 101).</div></div>
+<div class="step"><div class="i">2</div><div>40 mel filters: (40, 257) @ (257, 101) → (40, 101); log.</div></div>
+<div class="step"><div class="i">3</div><div>DCT, keep 13: (13, 101). Add Δ and ΔΔ (§5.5): stack to (39, 101). This 39-dimensional vector per 10 ms frame is the feature HuBERT clustered into 100 units for its first iteration (Chapter 15).</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · log and DCT">
+  <div class="qitem" data-answer="1">
+    <div class="qq">A recording is played 12 dB louder. Which MFCCs change?</div>
+    <div class="opts"><div class="opt">All of them equally</div><div class="opt">Only c[0]</div><div class="opt">None</div><div class="opt">Only the high-order ones</div></div>
+    <div class="expl"><b>Answer: only c[0].</b> A gain multiplies every band energy by the same factor, adding a constant to every log energy. The DCT of a constant vector is non-zero only at q = 0 (all other cosines sum to zero over the bands). This is why c[0] is often dropped or replaced by log frame energy.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why does truncating to 13 coefficients remove pitch information?</div>
+    <div class="opts"><div class="opt">The DCT cannot represent pitch</div><div class="opt">Pitch is in the phase, which MFCC discards</div><div class="opt">c[0] holds the pitch</div><div class="opt">Harmonics form a fast ripple across frequency, which projects onto high-order cosines that truncation discards</div></div>
+    <div class="expl"><b>Answer.</b> The envelope is smooth (low q), the harmonic comb is a periodic ripple (high q). Pitch is in the magnitude spectrum, as the harmonic spacing, not only in phase; c[0] is level.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">An orthonormal DCT of a (40, T) log-mel array, with no truncation, produces (40, T). What is preserved exactly?</div>
+    <div class="opts"><div class="opt">Everything: it is an invertible rotation of each frame's 40-vector, so distances and energy are preserved</div><div class="opt">Only the first 13 coefficients</div><div class="opt">Only the energy</div><div class="opt">Nothing; the DCT is lossy</div></div>
+    <div class="expl"><b>Answer.</b> D is orthogonal (D Dᵀ = I): Dᵀ inverts it and Euclidean norms are kept. Information is lost only by truncation, and before that by the filterbank and the discarded phase.</div>
+  </div>
+</div>
+
+<h2>5.5 · Dynamics and normalisation: Δ, ΔΔ and CMVN</h2>
+
+<p>MFCCs describe one frame. Speech is also characterised by how frames change, so features are usually extended
+with regression <b>deltas</b> over ±W frames (W = 2 in HTK and Kaldi):</p>
+
+<div class="mathblock">
+Δc<sub>t</sub> = <span class="frac"><span class="n"><span class="op">Σ</span><sub>n=1</sub><sup>W</sup> n (c<sub>t+n</sub> − c<sub>t−n</sub>)</span><span class="d">2 <span class="op">Σ</span><sub>n=1</sub><sup>W</sup> n<sup>2</sup></span></span>
+<span class="lbl">a least-squares slope; W = 2 divides by 10. ΔΔ applies the same operator to Δ. Edges are replicated</span>
+</div>
+
+<p>For c<sub>t</sub> = t² (slope 2t), the formula gives exactly 2t in the interior: [4, 6, 8, 10, 12, 14] at t = 2…7
+(<code>deltas</code>, asserted). Δ is a linear filter along time with taps [−2, −1, 0, 1, 2]/10, i.e. a Chapter 2
+FIR applied along the <span class="shp">(<b data-axis="time">T</b>)</span> axis.</p>
+
+<p><b>CMVN</b> (cepstral mean and variance normalisation) subtracts each coefficient's mean over the utterance and divides
+by its standard deviation. Subtracting the mean of log-spectral features removes any fixed convolutive channel (a
+microphone response is a filter, a filter adds a constant in the log domain, the constant is the mean). That is
+excellent for recognition, which should ignore the channel, and double-edged for spoofing detection, where channel
+and codec traces are sometimes exactly the evidence.</p>
+
+<h2>5.6 · Why mel features underperform for spoofing</h2>
+
+<p>Every design decision above serves <b>speech recognition</b>: keep what distinguishes phonemes (envelope,
+low and mid frequencies, perceptual scale), discard what does not (pitch detail, fine high-frequency structure,
+channel). A spoofing detector needs the opposite of several of these.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>mel / MFCC choice</th><th>good for recognition because</th><th>costly for spoofing because</th></tr></thead>
+<tbody>
+<tr><td>few, wide filters above 4 kHz</td><td>little phonetic information there</td><td>vocoder and upsampling artifacts concentrate there (Ch 6, 8)</td></tr>
+<tr><td>truncate to 13 cepstra</td><td>removes speaker pitch</td><td>removes fine spectral detail where synthesis errors show</td></tr>
+<tr><td>discard phase</td><td>phase matters little for intelligibility</td><td>vocoders often get phase wrong</td></tr>
+<tr><td>CMVN</td><td>removes the channel</td><td>removes channel and codec evidence</td></tr>
+<tr><td>log-mel is the TTS target</td><td>convenient</td><td>the attacker's acoustic model is trained to match exactly this representation</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The last row deserves emphasis. Most TTS systems predict an 80-band log-mel spectrogram and a vocoder turns it into
+a waveform. The acoustic model's loss is computed on log-mels, so its outputs are optimised to look right <i>in
+mel space</i>; whatever mel space averages away is free to be wrong. A detector that looks only through the same
+lens inherits the attacker's blind spot.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · dynamics and the spoofing view">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A training set's bona fide audio came through one microphone type, the spoofs were generated and never recorded. After CMVN on MFCCs, which cue is removed?</div>
+    <div class="opts"><div class="opt">Pitch</div><div class="opt">Frame-to-frame dynamics</div><div class="opt">The fixed spectral colouring of the microphone, which differed between classes</div><div class="opt">Nothing</div></div>
+    <div class="expl"><b>Answer.</b> A fixed microphone response is a constant offset in each log band, i.e. in each cepstral coefficient's mean, which CMVN subtracts. Pitch is mostly gone already (truncation); dynamics survive mean removal. Whether removing the cue is good depends on whether it would also separate classes at test time.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">Δ features with W = 2 add how much latency to a streaming detector at 10 ms hop?</div>
+    <div class="opts"><div class="opt">None</div><div class="opt">20 ms (two future frames)</div><div class="opt">40 ms</div><div class="opt">25 ms</div></div>
+    <div class="expl"><b>Answer: 20 ms.</b> Δ at frame t needs c<sub>t+1</sub> and c<sub>t+2</sub>. ΔΔ applies the operator again, needing two more frames: 40 ms in total for Δ + ΔΔ. 25 ms is the window length, a separate look-ahead.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why is log-mel a risky representation for a detector specifically, compared with a recogniser?</div>
+    <div class="opts"><div class="opt">TTS acoustic models are trained to match targets in log-mel space, so fakes are most accurate exactly in that view</div><div class="opt">Log-mel is lossy</div><div class="opt">Log-mel cannot be computed on fakes</div><div class="opt">Log-mel ignores time</div></div>
+    <div class="expl"><b>Answer.</b> Lossiness alone is not the issue (MFCC is lossier); what matters is that the attacker optimises precisely this view. Every other option is false.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Mel: m = 2595 log<sub>10</sub>(1 + f/700); linear-ish below 700 Hz, log above. The 4–8 kHz octave gets a quarter of the scale.</li>
+<li>Filterbank F <span class="shp">(<b data-axis="headdim">M</b>, <b data-axis="headdim">K</b>)</span> @ power <span class="shp">(<b data-axis="headdim">K</b>, <b data-axis="time">T</b>)</span> → <span class="shp">(<b data-axis="headdim">M</b>, <b data-axis="time">T</b>)</span>. Check for empty filters.</li>
+<li>Log: range compression and source × filter → source + filter. DCT: decorrelate; low q = envelope, high q = pitch ripple. MFCC = first 13; + Δ + ΔΔ = 39.</li>
+<li>CMVN removes fixed channels. Mel features discard the very regions and details where fakes are wrong.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">5.1</span><span class="ti">Reproduce torchaudio's MFCC</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Using only numpy, reproduce <code>torchaudio.transforms.MFCC(sample_rate=16000, n_mfcc=13, melkwargs={"n_fft":512, "hop_length":160, "win_length":400, "n_mels":40})</code>
+to 10<sup>−3</sup>. Note every difference from <code>vdd.dsp.mfcc</code> you have to reconcile.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>torchaudio uses an HTK mel scale with no area normalisation by default, a periodic Hann window, center=True with reflect padding,
+power 2, then <code>AmplitudeToDB</code> (10·log<sub>10</sub>, top_db clamp) rather than natural log, and an orthonormal DCT-II. Convert log bases
+(10 log<sub>10</sub> = 4.343 ln) and disable or match the clamp; then the arrays agree.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">5.2</span><span class="ti">Find the pitch in the cepstrum</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Synthesise a vowel with <code>source_filter_vowel(125, [(700, 80), (1220, 90), (2600, 120)], 16000, 4000)</code>. Take a 512-sample
+Hamming-windowed segment, compute the real cepstrum <code>irfft(log|rfft|)</code>, and find the largest peak between quefrency 40 and 300 samples.
+Repeat with F0 = 200 Hz. Then compute 13 MFCCs for both and compare them.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Peaks at 128 samples (125 Hz) and 80 samples (200 Hz). The two MFCC vectors are close: the formants (envelope) are the same, and
+the mel filterbank plus truncation remove most of the harmonic ripple. MFCC is, by design, a nearly pitch-blind envelope feature.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">5.3</span><span class="ti">Predict, then measure: high-band resolution</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Add a narrow artifact to clean speech: a 6.8 kHz sinusoid 35 dB below the speech peak. Predict whether it is visible in
+(a) the 257-bin log power spectrogram, (b) 80 log-mels, (c) 13 MFCCs. Then measure the change in each representation as a
+fraction of its natural frame-to-frame variability.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>(a) Clearly: one bin rises well above its neighbours. (b) Visible but diluted: the tone's energy is averaged into a 463 Hz-wide band.
+(c) Largely invisible: the band change is spread over all 13 cosines as a small perturbation smaller than normal variation. Same signal,
+three representations, three answers.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">5.4</span><span class="ti">Design a filterbank with no empty filters</span><span class="lvl">essential</span></div>
+<div class="eb"><p>For n_fft ∈ {256, 512, 1024} at 16 kHz, find the largest number of HTK mel filters with every filter containing at least one bin centre.
+Explain the pattern.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Use the widget or a loop over M with <code>(mel_filterbank(M, n_fft) &gt; 0).sum(1).min()</code>. The limit is set by the lowest filters, whose width in
+Hz shrinks like 1/M; doubling n_fft halves the bin spacing and roughly doubles the allowed M. The test asserts that M = 128 at n_fft 512
+has exactly one empty filter.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">5.5</span><span class="ti">Feature cost and size</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>For one second of audio, count multiplies for: the filterbank product (dense), the log, the DCT (dense matrix), and the deltas. Then the
+number of float32 values out, for log-mel 80, MFCC 39 and the raw power spectrogram.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Filterbank: 80 × 257 × 101 = 2.08 × 10<sup>6</sup> (sparse: about 2 × 257 × 101 = 5.2 × 10<sup>4</sup>, since each bin feeds at most two triangles).
+DCT 40 → 13: 13 × 40 × 101 = 5.3 × 10<sup>4</sup>. Deltas: 5 taps × 26 × 101 ≈ 1.3 × 10<sup>4</sup>. Outputs: log-mel 8,080; MFCC 3,939; power
+25,957 values. MFCC compresses the spectrogram 6.6× and is still smaller than the 16,000-sample waveform.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>S. S. Stevens, J. Volkmann and E. B. Newman, "A scale for the measurement of the psychological magnitude pitch", <i>JASA</i> 8, 1937 (the mel scale).</li>
+<li>S. B. Davis and P. Mermelstein, "Comparison of parametric representations for monosyllabic word recognition in continuously spoken sentences", <i>IEEE Trans. ASSP</i> 28(4), 1980 (MFCC).</li>
+<li>S. Young et al., <i>The HTK Book</i>, chapter 5 (filterbank, deltas, the 2595/700 formula).</li>
+<li>B. P. Bogert, M. J. R. Healy and J. W. Tukey, "The quefrency alanysis of time series for echoes", 1963 (the cepstrum).</li>
+<li>M. Sahidullah, T. Kinnunen and C. Hanilçi, "A comparison of features for synthetic speech detection", Interspeech 2015 (MFCC versus linear and inverted-mel features on spoofing).</li>
+<li>Reference code: <code>vdd/dsp.py</code> (hz_to_mel_htk, hz_to_mel_slaney, mel_filterbank, dct2_ortho, log_mel, mfcc, deltas, cmvn) · tests: <code>tests/test_vdd.py</code> (test_ch05_*).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("05");</script>
+</body>
+</html>

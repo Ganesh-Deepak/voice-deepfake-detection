@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 3 — The Discrete Fourier Transform</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>3 · The Discrete Fourier Transform</h1>
+<p class="lead">The DFT turns N samples into N complex numbers, one per frequency, and back again without losing
+anything. It is the engine inside every spectrogram, filterbank feature and fast convolution in this course.
+What is hard about it is not the formula but its consequences: which frequencies the bins stand for, why a pure
+tone smears across every bin, what zero padding does and does not buy, and why the FFT is fast. Each is derived
+here from the picture of Chapter 1: the DFT is a change of basis onto rotating phasors.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch01-sinusoids.html">Ch&nbsp;01</a> &mdash; correlation with e<sup>−jωn</sup>; orthogonal probes<br><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; frequency response is a Fourier transform<div class="sep"></div><span class="k">Leads to</span><a href="ch04-stft.html">Ch&nbsp;04</a> &mdash; the DFT applied frame by frame<div class="sep"></div><span class="k">Why this chapter</span>Every hand-crafted feature in anti-spoofing starts with |DFT|². Its resolution and its leakage decide what a feature can and cannot see.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">The DFT is <i>X</i>[<i>k</i>] = Σ<sub><i>n</i></sub> <i>x</i>[<i>n</i>] <i>e</i><sup>−<i>j</i>2π<i>kn</i>/<i>N</i></sup>:
+the inner product of the signal with N orthogonal phasors, so it is a matrix product
+<b>X = W x</b> with W of shape (N, N), and it is exactly invertible. Bin <i>k</i> stands for frequency
+<i>k f</i><sub>s</sub>/<i>N</i>; for a real signal bins <i>k</i> and <i>N</i> − <i>k</i> are conjugates, so only
+<b>N/2 + 1</b> bins carry information (257 for N = 512). A sinusoid whose frequency falls between bins does not
+land in one bin: its energy <b>leaks</b> into all of them, because the DFT implicitly repeats the N samples
+periodically and the repetition has a jump. Zero padding samples the same underlying spectrum more densely but
+cannot separate two tones closer than about <i>f</i><sub>s</sub>/<i>N</i>. The FFT computes the same N numbers in
+O(<i>N</i> log <i>N</i>) by splitting even and odd samples recursively, 114× fewer multiplies than the matrix
+at N = 512. Multiplying DFTs is circular convolution, and energy is preserved (Parseval).</p>
+</div>
+
+<h2>3.1 · The DFT as a change of basis</h2>
+
+<p>Chapter 1 showed that the N probe phasors <span class="math">e<sup>j2πkn/N</sup></span>, k = 0…N−1, are
+orthogonal over N samples. N orthogonal vectors in an N-dimensional space form a <b>basis</b>: any signal of
+length N is a unique combination of them. The DFT finds the coefficients; the inverse DFT rebuilds the signal.</p>
+
+<div class="mathblock">
+X[k] = <span class="op">Σ</span><sub>n=0</sub><sup>N−1</sup> x[n] e<sup>−j2πkn/N</sup>&nbsp;&nbsp;&nbsp;&nbsp;
+x[n] = <span class="frac"><span class="n">1</span><span class="d">N</span></span> <span class="op">Σ</span><sub>k=0</sub><sup>N−1</sup> X[k] e<sup>+j2πkn/N</sup>
+<span class="lbl">analysis (forward) and synthesis (inverse). The 1/N sits on the inverse in numpy, torch and librosa</span>
+</div>
+
+<p>In matrix form, with <span class="math">W[k, n] = e<sup>−j2πkn/N</sup></span>:</p>
+
+<pre><code>n = np.arange(N)
+W = np.exp(-2j * np.pi * np.outer(n, n) / N)   # (N, N) complex: row k = conjugated probe k
+X = W @ x                                      # (N,) -> (N,)    forward DFT
+x_back = (W.conj().T @ X) / N                  # (N,) -> (N,)    inverse: W^H W = N I
+assert np.allclose(x_back, x)</code></pre>
+
+<p>Two facts make the inverse this simple. Orthogonality gives <span class="math">W<sup>H</sup>W = N·I</span>, so
+<span class="math">W<sup>−1</sup> = W<sup>H</sup>/N</span>. And nothing is lost: N real samples in, N complex
+numbers out, but for real input half of those complex numbers are redundant (§3.2), so the count of real degrees
+of freedom matches.</p>
+
+<p>Shapes in batched code: the transform runs along the <b>time</b> axis and replaces it with a
+<b>frequency</b> axis. A batch <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">N</b>)</span> goes
+through <code>np.fft.rfft(x, axis=-1)</code> to <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="headdim">K</b>)</span>
+with K = N/2 + 1. The colours change because the axis means something different now.</p>
+
+<h3>What each bin means</h3>
+
+<p>Bin k correlates with a phasor that completes exactly k cycles in N samples, so its frequency is</p>
+
+<div class="mathblock">
+f<sub>k</sub> = k · f<sub>s</sub> / N&nbsp;&nbsp;Hz,&nbsp;&nbsp;&nbsp; k = 0, 1, …, N/2
+<span class="lbl">N = 512 at 16 kHz: spacing 31.25 Hz; bin 0 = DC, bin 256 = 8000 Hz = Nyquist</span>
+</div>
+
+<p>Bins above N/2 are the negative frequencies wrapped around: bin N − k is frequency −k·f<sub>s</sub>/N
+(Chapter 0's folding again). <code>np.fft.fftfreq(N, 1/fs)</code> lists them in that order.</p>
+
+<h2>3.2 · Symmetry: why 257 bins, not 512</h2>
+
+<p>For real x, take the complex conjugate of X[N − k]:</p>
+
+<div class="mathblock">
+X[N − k] = <span class="op">Σ</span> x[n] e<sup>−j2π(N−k)n/N</sup> = <span class="op">Σ</span> x[n] e<sup>+j2πkn/N</sup> = X[k]<sup>*</sup>
+<span class="lbl">e<sup>−j2πNn/N</sup> = 1 for integer n; x[n] real so conjugation only flips the exponent</span>
+</div>
+
+<p>So bins 1…N/2 − 1 have conjugate twins, X[0] (the sum) and X[N/2] (the alternating sum) are real, and
+<code>rfft</code> returns only k = 0…N/2: <b>N/2 + 1</b> complex values. For N = 512 that is 257, the "K = 257"
+you will see in every STFT shape in Part 0.</p>
+
+<div class="example">
+<span class="t">Worked example: read a spectrum</span>
+<p>x = [1, 2, 0, −1] (N = 4) gave X = [2, 1 − 3j, 0, 1 + 3j] in Chapter 1.</p>
+<div class="step"><div class="i">1</div><div>rfft keeps k = 0, 1, 2: [2, 1 − 3j, 0]. X[3] = conj(X[1]), as derived.</div></div>
+<div class="step"><div class="i">2</div><div>Mean of x: X[0]/N = 2/4 = 0.5. Check: (1 + 2 + 0 − 1)/4 = 0.5.</div></div>
+<div class="step"><div class="i">3</div><div>Component at k = 1 (f<sub>s</sub>/4): a real sinusoid with amplitude 2|X[1]|/N = 2√10/4 = 1.581 and phase ∠X[1] = atan2(−3, 1) = −1.249 rad. The factor 2 counts the conjugate twin; k = 0 and k = N/2 have no twin and use 1/N.</div></div>
+<div class="step"><div class="i">4</div><div>Rebuild: 0.5 + 1.581 cos(πn/2 − 1.249) gives 1, 2, 0, −1 at n = 0…3. Four numbers in, the same four numbers out.</div></div>
+</div>
+
+<h3>Parseval: energy is preserved</h3>
+
+<div class="mathblock">
+<span class="op">Σ</span><sub>n</sub> |x[n]|<sup>2</sup> = <span class="frac"><span class="n">1</span><span class="d">N</span></span> <span class="op">Σ</span><sub>k</sub> |X[k]|<sup>2</sup>
+<span class="lbl">for [1, 2, 0, −1]: 1 + 4 + 0 + 1 = 6 and (4 + 10 + 0 + 10)/4 = 6 (test_ch03_dft)</span>
+</div>
+
+<p>This is the justification for reading |X[k]|² as "the energy at frequency k" and for summing bins inside a
+filter to get a band energy (Chapter 5). A <b>power spectrum</b> is |X[k]|² (often divided by N or by the window
+energy); a magnitude spectrum is |X[k]|; a log spectrum is either in dB.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · bins and symmetry">
+  <div class="qitem" data-answer="1">
+    <div class="qq">fs = 16 kHz, N = 400 (a 25 ms frame, no padding). Which frequency does bin 50 stand for, and how many rfft bins are there?</div>
+    <div class="opts"><div class="opt">1562.5 Hz; 257 bins</div><div class="opt">2000 Hz; 201 bins</div><div class="opt">2000 Hz; 200 bins</div><div class="opt">1562.5 Hz; 201 bins</div></div>
+    <div class="expl"><b>Answer: 2000 Hz, 201 bins.</b> Spacing 16000/400 = 40 Hz, 50 × 40 = 2000 Hz; N/2 + 1 = 201. 1562.5 Hz and 257 bins are the values for N = 512.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">X = rfft(x) for real x of even length N. Which entries are guaranteed real?</div>
+    <div class="opts"><div class="opt">All of them</div><div class="opt">None</div><div class="opt">Only X[0]</div><div class="opt">X[0] and X[N/2]</div></div>
+    <div class="expl"><b>Answer.</b> X[0] = Σ x[n] and X[N/2] = Σ (−1)<sup>n</sup> x[n] are sums of real numbers. Every other bin has a non-trivial phase. For odd N there is no N/2 bin, so only X[0].</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why does the inverse DFT carry a factor 1/N?</div>
+    <div class="opts"><div class="opt">Because the probes are orthogonal with squared norm N, so W<sup>H</sup>W = N·I</div><div class="opt">To normalise the sampling rate</div><div class="opt">Because half the bins are redundant</div><div class="opt">It is arbitrary and can be dropped</div></div>
+    <div class="expl"><b>Answer.</b> Each probe has Σ|e<sup>jθ</sup>|² = N with itself. The 1/N could instead be split as 1/√N on both sides (the "orthonormal" convention, <code>norm="ortho"</code>), but it cannot be dropped entirely, or the round trip scales by N.</div>
+  </div>
+</div>
+
+<h2>3.3 · Leakage: why a pure tone smears</h2>
+
+<p>The DFT only probes frequencies with a whole number of cycles in N samples. Take a tone that does not fit,
+say f = 1015.625 Hz at f<sub>s</sub> = 16 kHz with N = 512: that is 32.5 cycles, exactly halfway between bins 32 and
+33. By Chapter 1's geometric series, the correlation with every probe is non-zero.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>tone (N = 512, 16 kHz)</th><th class="num">cycles in N</th><th class="num">energy in the bin(s) at the tone</th></tr></thead>
+<tbody>
+<tr><td>1000 Hz (bin 32 exactly)</td><td class="num">32</td><td class="num">100% in bin 32</td></tr>
+<tr><td>1015.625 Hz (between 32 and 33)</td><td class="num">32.5</td><td class="num">81.1% in bins 32 + 33; 18.9% spread over every other bin</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Computed with a rectangular window, <code>test_ch03_leakage</code>.</p>
+
+<p>There is a second, equivalent explanation that tells you how to fix it. The DFT treats its N samples as one
+period of an infinitely repeating signal (the inverse DFT formula is N-periodic in n). If the tone does not complete
+a whole number of cycles, the repetition has a jump where the end meets the start, and a jump contains energy at
+every frequency. Taking N samples is multiplying the infinite tone by a <b>rectangular window</b>, and the spectrum
+of a product is the spectrum of the tone (one spike) convolved with the spectrum of the window. The rectangle's
+spectrum is the Dirichlet kernel of Chapter 1, with side lobes only 13.26 dB below its peak.</p>
+
+<div data-viz="dft"></div>
+
+<p>Move the slider to a half-integer frequency with the rectangular window, then switch to Hann. The far-away bins
+drop by tens of dB: a window that tapers to zero at both ends removes the jump. The price is a wider main lobe, so
+the energy that does stay near the tone spreads over more bins. Chapter 4 quantifies the trade.</p>
+
+<div class="box gotcha">
+<span class="t">Leakage looks like signal</span>
+<p style="margin-bottom:0">With a rectangular window, a strong low-frequency vowel harmonic leaks energy into the
+6–8 kHz bins at levels comparable to real high-frequency content. A detector reading those bins would learn from
+leakage of the voiced spectrum, not from what is actually up there. Every STFT used for features in this course is
+windowed (Hann or Hamming) for this reason.</p>
+</div>
+
+<h2>3.4 · Resolution and zero padding</h2>
+
+<p>Two different quantities get called "resolution" and they must be kept apart:</p>
+<ul>
+<li><b>Bin spacing</b> f<sub>s</sub>/N<sub>fft</sub>: how densely the spectrum is <i>sampled</i>.</li>
+<li><b>Resolving power</b>, about f<sub>s</sub>/N<sub>win</sub> times a window-dependent factor: how close two tones can be and still produce two separate peaks. It is set by the length of actual signal, N<sub>win</sub>.</li>
+</ul>
+
+<p><b>Zero padding</b> appends zeros so that N<sub>fft</sub> &gt; N<sub>win</sub>. It changes the bin spacing and
+nothing else: the zeros add no information, so the main lobes keep their width and are simply drawn with more
+points. This is why an STFT with a 400-sample window and n_fft = 512 (the most common speech setting) has bins every
+31.25 Hz but cannot separate two tones 31.25 Hz apart: its resolving power is set by 400 samples and the window,
+about 2 × 40 = 80 Hz main-lobe half-width for a Hann window.</p>
+
+<div class="example">
+<span class="t">Worked example: can we see the pitch harmonics?</span>
+<p>A male voice at F0 = 110 Hz has harmonics every 110 Hz. Frame: 25 ms (400 samples) with a Hann window, n_fft 512.</p>
+<div class="step"><div class="i">1</div><div>Hann main lobe: first nulls at ±2 bins of the <i>unpadded</i> 400-point transform, i.e. ±2 × 40 Hz = ±80 Hz around each harmonic.</div></div>
+<div class="step"><div class="i">2</div><div>Adjacent harmonics are 110 Hz apart, more than the 80 Hz half-width, so the lobes overlap only partially: the harmonics are visible as ripples, but shallow.</div></div>
+<div class="step"><div class="i">3</div><div>For a 220 Hz female voice they are clearly separated. For a 10 ms window (160 samples, 100 Hz bins, ±200 Hz lobes) none are: the spectrum shows only the smooth envelope. This is the time-frequency trade-off of Chapter 4, and it is why the choice "25 ms" is not arbitrary.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · leakage and resolution">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A 400-sample frame is zero-padded to 4096 before the FFT. Compared with n_fft = 512, what improves?</div>
+    <div class="opts"><div class="opt">The ability to separate two close tones</div><div class="opt">The signal-to-noise ratio of each bin</div><div class="opt">Only the density of frequency samples: peaks are located more precisely on the plot</div><div class="opt">The time resolution</div></div>
+    <div class="expl"><b>Answer.</b> Zero padding interpolates the same underlying spectrum (the DTFT of the windowed 400 samples). It helps read peak positions but adds no information, so separating close tones and noise per bin are unchanged; time resolution is set by the 400 samples.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why does a tone at 32.5 cycles per frame leak into far-away bins under a rectangular window?</div>
+    <div class="opts"><div class="opt">The implied periodic repetition has a discontinuity at the frame boundary, and a jump has energy at all frequencies</div><div class="opt">The FFT has rounding error</div><div class="opt">Aliasing from above Nyquist</div><div class="opt">Because 32.5 is not a power of two</div></div>
+    <div class="expl"><b>Answer.</b> The DFT's synthesis formula is N-periodic, so it "sees" the frame repeated; half a cycle left over means a jump. FFT rounding is at the 10<sup>−15</sup> level. Aliasing concerns frequencies above f<sub>s</sub>/2. Powers of two are about FFT speed, not leakage.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Two tones at 1000 Hz and 1020 Hz, fs = 16 kHz. Which analysis can show two peaks?</div>
+    <div class="opts"><div class="opt">400-sample Hann window, n_fft 4096</div><div class="opt">400-sample rectangular window, n_fft 512</div><div class="opt">160-sample Hann window, n_fft 8192</div><div class="opt">2048-sample Hann window (128 ms), n_fft 2048</div></div>
+    <div class="expl"><b>Answer: the 2048-sample window.</b> 20 Hz apart needs a main lobe narrower than that: Hann half-width 2f<sub>s</sub>/N<sub>win</sub> = 2 × 16000/2048 = 15.6 Hz. 400 samples give 80 Hz (40 Hz rectangular), 160 samples 200 Hz, whatever n_fft is.</div>
+  </div>
+</div>
+
+<h2>3.5 · The FFT: the same answer, N log N</h2>
+
+<p>The matrix product costs N² complex multiplies. The Cooley–Tukey FFT splits the sum into even and odd samples
+(N a power of two):</p>
+
+<div class="mathblock">
+X[k] = <span class="op">Σ</span><sub>m</sub> x[2m] e<sup>−j2πkm/(N/2)</sup> + e<sup>−j2πk/N</sup> <span class="op">Σ</span><sub>m</sub> x[2m+1] e<sup>−j2πkm/(N/2)</sup> = E[k] + w<sup>k</sup> O[k]
+<span class="lbl">two half-size DFTs, E and O, combined with "twiddle factors" w<sup>k</sup> = e<sup>−j2πk/N</sup></span>
+</div>
+
+<p>E and O are N/2-periodic, and <span class="math">w<sup>k+N/2</sup> = −w<sup>k</sup></span>, so one twiddle multiply
+serves two outputs: <span class="math">X[k] = E[k] + w<sup>k</sup>O[k]</span> and
+<span class="math">X[k + N/2] = E[k] − w<sup>k</sup>O[k]</span>. Recursing log<sub>2</sub>N levels, each doing N/2
+multiplies, costs <span class="math">(N/2) log<sub>2</sub>N</span>.</p>
+
+<pre><code>def fft_radix2(x):                       # (N,) -> (N,), N a power of two   (vdd/dsp.py)
+    N = len(x)
+    if N == 1: return x.astype(complex)
+    E, O = fft_radix2(x[0::2]), fft_radix2(x[1::2])          # (N/2,) each
+    t = np.exp(-2j*np.pi*np.arange(N//2)/N) * O             # twiddled odd half
+    return np.concatenate([E + t, E - t])                   # butterflies</code></pre>
+
+<div class="tw">
+<table>
+<thead><tr><th class="num">N</th><th class="num">matrix N²</th><th class="num">FFT (N/2)log<sub>2</sub>N</th><th class="num">ratio</th></tr></thead>
+<tbody>
+<tr><td class="num">512</td><td class="num">262,144</td><td class="num">2,304</td><td class="num">113.8×</td></tr>
+<tr><td class="num">1,024</td><td class="num">1,048,576</td><td class="num">5,120</td><td class="num">204.8×</td></tr>
+<tr><td class="num">4,096</td><td class="num">16,777,216</td><td class="num">24,576</td><td class="num">682.7×</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Library FFTs (FFTW, pocketfft in numpy, cuFFT) handle any N with mixed radices, but powers of two and products of
+small primes are fastest. That, and not any property of speech, is why n_fft is 512 rather than 400.</p>
+
+<h2>3.6 · The convolution theorem</h2>
+
+<p>Chapter 2 showed that an LTI system multiplies each frequency component by H. The discrete version, exactly:</p>
+
+<div class="mathblock">
+DFT(x ⊛ h) = DFT(x) · DFT(h)
+<span class="lbl">⊛ is CIRCULAR convolution of length N: indices wrap modulo N. Multiplication of spectra is convolution of signals</span>
+</div>
+
+<p>To get ordinary (linear) convolution, pad both to at least N<sub>x</sub> + N<sub>h</sub> − 1 so the wrap-around
+lands on zeros. Two consequences used later: filtering in the frequency domain is a bin-by-bin multiply (Chapter 5's
+filterbanks are a matrix multiply on |X|²), and a <b>log</b> turns a product of spectra into a sum, which is how
+cepstra separate the vocal-tract filter from the source (Chapters 5 and 7).</p>
+
+<div class="quiz" data-title="Checkpoint 3 · FFT and convolution theorem">
+  <div class="qitem" data-answer="1">
+    <div class="qq">You multiply rfft(x, 512) by rfft(h, 512) and take irfft, with len(x) = 400 and len(h) = 200. What goes wrong?</div>
+    <div class="opts"><div class="opt">Nothing</div><div class="opt">The last 87 output samples wrap around onto the first 87</div><div class="opt">The result is complex</div><div class="opt">The result is shifted by 200 samples</div></div>
+    <div class="expl"><b>Answer.</b> Linear convolution has 400 + 200 − 1 = 599 samples; a 512-point transform can hold 512, so 599 − 512 = 87 samples wrap around (circular convolution). Use n ≥ 599, e.g. 1024. irfft returns real output; there is no shift.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">Speech is modelled as excitation e convolved with a vocal-tract filter h. In which representation are the two ADDED?</div>
+    <div class="opts"><div class="opt">The waveform</div><div class="opt">The magnitude spectrum</div><div class="opt">The log magnitude spectrum</div><div class="opt">The phase spectrum only</div></div>
+    <div class="expl"><b>Answer: the log magnitude.</b> Convolution → product of spectra → log turns the product into log|E| + log|H|. In the waveform they are convolved, in the magnitude spectrum multiplied. This sum is what the cepstrum then separates by "frequency of ripple".</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">How many complex multiplies does a radix-2 FFT of length 2048 need (twiddles only)?</div>
+    <div class="opts"><div class="opt">11,264</div><div class="opt">22,528</div><div class="opt">4,194,304</div><div class="opt">2,048</div></div>
+    <div class="expl"><b>Answer: 11,264.</b> (N/2) log<sub>2</sub>N = 1024 × 11. 22,528 forgets that one multiply serves both butterfly outputs. 4,194,304 = N² is the matrix method.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>DFT = projection onto N orthogonal phasors: X = W x, W (N, N), inverse W<sup>H</sup>/N. It maps <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">N</b>)</span> → <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="headdim">K</b>)</span>.</li>
+<li>Bin k ↔ k·f<sub>s</sub>/N Hz. Real input: keep N/2 + 1 bins. |X|² is energy per bin (Parseval).</li>
+<li>Off-bin tones leak; windows trade side lobes for main-lobe width. Zero padding densifies, it does not resolve.</li>
+<li>FFT is (N/2)log<sub>2</sub>N. Product of spectra = circular convolution; log of a product = sum.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">3.1</span><span class="ti">Your own FFT, checked</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement the recursive radix-2 FFT and an inverse using the trick ifft(X) = conj(fft(conj(X)))/N. Check both
+against numpy for N = 1…1024 (powers of two) and time the recursion against the matrix product for N = 1024.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>The conj trick works because conj(Σ conj(X[k]) e<sup>−jθ</sup>) = Σ X[k] e<sup>+jθ</sup>. In pure Python the
+recursion is slower than numpy's matrix product for small N (interpreter overhead), but its operation count is 205× lower at
+N = 1024; numpy's own FFT is about 3 orders of magnitude faster than either.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">3.2</span><span class="ti">Read amplitude and phase off a spectrum</span><span class="lvl">essential</span></div>
+<div class="eb"><p>x[n] = 0.3 + 0.8 cos(2π·5n/64 + 1.0) + 0.2 cos(2π·12n/64 − 0.5), N = 64. Predict every non-zero rfft bin
+(value, not just magnitude), then check.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>X[0] = 64 × 0.3 = 19.2. X[5] = (64 × 0.8/2) e<sup>j1.0</sup> = 25.6 e<sup>j1.0</sup> = 13.83 + 21.54j. X[12] = 6.4 e<sup>−j0.5</sup> = 5.62 − 3.07j.
+All others are 0 to machine precision because both tones are on-bin.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">3.3</span><span class="ti">Predict, then measure: leakage floor</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>For a 1015.625 Hz tone (N = 512, 16 kHz), predict the level of bin 100 relative to the peak for the rectangular,
+Hann and Hamming windows, using the side-lobe numbers of Chapter 4 as a guide. Then measure.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Bin 100 is 67.5 bins away. Measured: rectangular −38.7 dB, Hamming −57.5 dB, Hann −117.3 dB. The rectangular
+window's side lobes start at −13 dB and fall at only 6 dB per octave; Hamming's start lowest (−43 dB) but also fall at
+6 dB per octave; Hann's start at −31 dB but fall at 18 dB per octave, so far from the tone Hann wins by about 60 dB.
+"Lowest highest side lobe" and "lowest far side lobes" are different properties.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">3.4</span><span class="ti">Fast convolution</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement linear convolution via rfft/irfft with correct padding and verify against <code>np.convolve</code> for a
+64,600-sample signal and a 6,400-tap room impulse response. What n do you choose, and why a power of two?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Need n ≥ 64,600 + 6,400 − 1 = 70,999; the next power of two is 131,072, but 72,000 = 2<sup>6</sup>·3<sup>2</sup>·5<sup>3</sup> is also fast in
+pocketfft. <code>scipy.signal.fftconvolve</code> and <code>scipy.fft.next_fast_len</code> make these choices for you.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">3.5</span><span class="ti">Energy bookkeeping</span><span class="lvl">essential</span></div>
+<div class="eb"><p>With rfft output (N/2 + 1 bins) of a real signal, write Parseval correctly. Which bins get weight 1 and which weight 2?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Σ x² = (1/N)(|X[0]|² + 2Σ<sub>k=1</sub><sup>N/2−1</sup>|X[k]|² + |X[N/2]|²) for even N. The doubled bins stand for their missing conjugate twins;
+DC and Nyquist have none. Forgetting this inflates band energies near DC and Nyquist by 2× in hand-rolled features.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>J. W. Cooley and J. W. Tukey, "An algorithm for the machine calculation of complex Fourier series", <i>Math. Comp.</i> 19, 1965.</li>
+<li>F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", <i>Proc. IEEE</i> 66(1), 1978 (leakage and windows; the classic reference).</li>
+<li>J. O. Smith, <a href="https://ccrma.stanford.edu/~jos/mdft/">Mathematics of the DFT</a> (DFT as change of basis, Parseval, convolution theorem).</li>
+<li>A. V. Oppenheim and R. W. Schafer, <i>Discrete-Time Signal Processing</i>, 3rd ed., chapters 8 (DFT) and 9 (FFT).</li>
+<li>Reference code: <code>vdd/dsp.py</code> (dft_matrix, dft, fft_radix2, bin_hz, fft_flops) · tests: <code>tests/test_vdd.py</code> (test_ch03_dft, test_ch03_leakage).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("03");</script>
+</body>
+</html>

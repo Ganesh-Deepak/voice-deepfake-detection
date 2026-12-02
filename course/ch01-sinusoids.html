@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 1 — Sinusoids, Phasors and Complex Numbers</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>1 · Sinusoids, Phasors and Complex Numbers</h1>
+<p class="lead">Every tool in audio analysis (filters, the Fourier transform, the spectrogram, pitch, phase
+features) is written in terms of complex exponentials <i>e</i><sup><i>jωn</i></sup>. They look like an
+unnecessary abstraction for a real-valued signal. This chapter shows why they are the simplest possible
+description: a sinusoid is a point rotating in a plane, and the plane is the complex plane. Once that clicks,
+amplitude, phase, frequency and the "correlate with a sinusoid" idea behind the DFT are all one picture.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch00-sampling.html">Ch&nbsp;00</a> &mdash; ω = 2πf/f<sub>s</sub> in radians per sample<div class="sep"></div><span class="k">Leads to</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; filters scale and rotate each phasor<br><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; the DFT is an inner product with phasors<div class="sep"></div><span class="k">Why this chapter</span>The rest of Part 0 is unreadable without e<sup>jωn</sup>. This is the chapter that makes it ordinary.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in five sentences</span>
+<p style="margin-bottom:0">A sinusoid <i>A</i> cos(ω<i>n</i> + φ) has three numbers: amplitude <i>A</i>,
+frequency ω and phase φ. Euler's formula <i>e</i><sup><i>jθ</i></sup> = cos θ + <i>j</i> sin θ lets us write it as
+the real part of a rotating complex number, <i>A e</i><sup><i>jφ</i></sup> · <i>e</i><sup><i>jωn</i></sup>: a fixed
+<b>phasor</b> <i>A e</i><sup><i>jφ</i></sup> (amplitude and phase packed into one complex number) times a unit
+rotation. Adding sinusoids of one frequency is then just adding phasors, and delaying a sinusoid is multiplying
+its phasor by <i>e</i><sup>−<i>jωd</i></sup>. To find how much of a frequency ω a signal contains, multiply by
+<i>e</i><sup>−<i>jωn</i></sup> and sum: everything at other frequencies spins and cancels, and what remains is
+the phasor of the ω component. That sum is the Fourier transform.</p>
+</div>
+
+<h2>1.1 · The three numbers of a sinusoid</h2>
+
+<div class="mathblock">
+x[n] = A cos(ω n + φ)
+<span class="lbl">A ≥ 0 amplitude · ω radians per sample (= 2πf/f<sub>s</sub>) · φ phase in radians, the angle at n = 0</span>
+</div>
+
+<p><b>Amplitude</b> is the peak value. Its power (mean square over whole periods) is <span class="math">A²/2</span>,
+so its RMS is <span class="math">A/√2</span>. <b>Frequency</b> sets how fast the angle advances: ω radians each
+sample, so one period is 2π/ω samples (a 440 Hz tone at 16 kHz has ω = 2π·440/16000 = 0.1728 rad/sample and a
+period of 36.36 samples, not a whole number, which is fine). <b>Phase</b> sets where in its cycle the wave is at
+<span class="math">n = 0</span>; a phase of −π/2 turns a cosine into a sine, since cos(θ − π/2) = sin θ.</p>
+
+<p>Phase is the number people ignore and should not. Shifting a sinusoid by <span class="math">d</span> samples
+gives <span class="math">A cos(ω(n − d) + φ) = A cos(ωn + φ − ωd)</span>: <b>a delay is a phase shift</b>, and
+the size of the shift is proportional to frequency. That proportionality is why a pure delay has a phase that
+falls linearly with frequency (Chapter 2), and why "group delay" features measure how phase changes with
+frequency (Chapter 6).</p>
+
+<h2>1.2 · Complex numbers as rotations</h2>
+
+<p>A complex number <span class="math">z = a + jb</span> is a point (a, b) in the plane. Engineers write
+<span class="math">j</span> for √−1 because <span class="math">i</span> is current. Its <b>magnitude</b> is
+|z| = √(a² + b²) and its <b>angle</b> is ∠z = atan2(b, a). Polar form writes the same point as magnitude and
+angle:</p>
+
+<div class="mathblock">
+z = |z| (cos θ + j sin θ) = |z| e<sup>jθ</sup>
+<span class="lbl">Euler's formula, e<sup>jθ</sup> = cos θ + j sin θ, is what lets the exponential stand for a point on the unit circle</span>
+</div>
+
+<p>Why does the exponential appear? Because multiplying two complex numbers <b>multiplies their magnitudes and
+adds their angles</b>, which is exactly what exponents do:
+<span class="math">r<sub>1</sub>e<sup>jθ<sub>1</sub></sup> · r<sub>2</sub>e<sup>jθ<sub>2</sub></sup> = r<sub>1</sub>r<sub>2</sub>e<sup>j(θ<sub>1</sub>+θ<sub>2</sub>)</sup></span>.
+Multiplying by <span class="math">e<sup>jθ</sup></span> is a <b>rotation by θ</b>, without stretching.
+Multiplying by <span class="math">j = e<sup>jπ/2</sup></span> rotates by 90°: <span class="math">j · j = e<sup>jπ</sup> = −1</span>,
+which is where √−1 comes from geometrically.</p>
+
+<h3>The rotating phasor</h3>
+
+<p>Now the key construction. The sequence <span class="math">e<sup>jωn</sup></span> is a point on the unit circle
+that advances by ω radians every sample. Multiply it by a fixed complex number
+<span class="math">c = A e<sup>jφ</sup></span>, the <b>phasor</b>:</p>
+
+<div class="mathblock">
+c · e<sup>jωn</sup> = A e<sup>j(ωn + φ)</sup> = A cos(ωn + φ) + j A sin(ωn + φ)
+<span class="lbl">the real part is our sinusoid; the phasor c holds A and φ, and e<sup>jωn</sup> supplies the motion</span>
+</div>
+
+<p>And since cos θ = (<i>e</i><sup><i>jθ</i></sup> + <i>e</i><sup>−<i>jθ</i></sup>)/2, a real cosine is the sum of
+<b>two</b> counter-rotating phasors:</p>
+
+<div class="mathblock">
+A cos(ωn + φ) = <span class="frac"><span class="n">A</span><span class="d">2</span></span> e<sup>jφ</sup> e<sup>jωn</sup> + <span class="frac"><span class="n">A</span><span class="d">2</span></span> e<sup>−jφ</sup> e<sup>−jωn</sup>
+<span class="lbl">a positive-frequency phasor and its mirror image at −ω; the imaginary parts cancel</span>
+</div>
+
+<p>This is why the spectrum of every real signal is symmetric: each real sinusoid shows up at +ω and at −ω with
+conjugate phasors. Chapter 3 uses it to keep only <span class="math">N/2 + 1</span> of <span class="math">N</span>
+DFT bins.</p>
+
+<div class="example">
+<span class="t">Worked example: add two sinusoids of the same frequency</span>
+<p>What is 3 cos(ωn) + 4 sin(ωn) as a single sinusoid?</p>
+<div class="step"><div class="i">1</div><div>Write each as a phasor at ω. 3 cos(ωn) has phasor 3 (angle 0). 4 sin(ωn) = 4 cos(ωn − π/2) has phasor 4e<sup>−jπ/2</sup> = −4j.</div></div>
+<div class="step"><div class="i">2</div><div>Add the phasors: 3 − 4j. Magnitude √(9 + 16) = <b>5</b>; angle atan2(−4, 3) = <b>−0.9273 rad</b> (−53.13°).</div></div>
+<div class="step"><div class="i">3</div><div>So 3 cos(ωn) + 4 sin(ωn) = <b>5 cos(ωn − 0.9273)</b>, for every n and every ω. No trigonometric identities needed: adding phasors did the work.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · phasors">
+  <div class="qitem" data-answer="1">
+    <div class="qq">The phasor of a sinusoid is multiplied by e<sup>jπ/4</sup>. What changes?</div>
+    <div class="opts"><div class="opt">Its frequency rises by π/4 rad/sample</div><div class="opt">Its phase increases by π/4; amplitude and frequency are unchanged</div><div class="opt">Its amplitude is multiplied by π/4</div><div class="opt">It becomes complex-valued</div></div>
+    <div class="expl"><b>Answer: phase.</b> |e<sup>jπ/4</sup>| = 1, so the magnitude is unchanged, and the angle adds. Frequency lives in e<sup>jωn</sup>, which is untouched. The real part of the rotated phasor times e<sup>jωn</sup> is still a real sinusoid.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">cos(ωn) + cos(ωn + π) equals:</div>
+    <div class="opts"><div class="opt">2 cos(ωn)</div><div class="opt">cos(2ωn)</div><div class="opt">0</div><div class="opt">√2 cos(ωn + π/2)</div></div>
+    <div class="expl"><b>Answer: 0.</b> Phasors 1 and e<sup>jπ</sup> = −1 sum to zero: perfect cancellation. Same-frequency sums never change frequency (so not cos 2ωn). √2 would be the result for a phase difference of π/2, not π.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A sinusoid at ω = 0.5 rad/sample is delayed by 4 samples. What happens to its phasor?</div>
+    <div class="opts"><div class="opt">Multiplied by e<sup>−j2</sup>: phase decreases by 2 rad</div><div class="opt">Multiplied by e<sup>−j4</sup></div><div class="opt">Multiplied by 4</div><div class="opt">Unchanged; delays do not affect phase</div></div>
+    <div class="expl"><b>Answer.</b> A delay of d samples subtracts ωd = 0.5 × 4 = 2 radians of phase. e<sup>−j4</sup> forgets that the shift scales with frequency. A delay never changes amplitude.</div>
+  </div>
+</div>
+
+<h2>1.3 · Measuring "how much of frequency ω": the inner product</h2>
+
+<p>Here is the question the whole of Part 0 is built to answer: given a signal <span class="math">x[n]</span>,
+how much of it is a sinusoid at frequency ω, and with what phase? The answer is to <b>correlate</b> it with a
+phasor rotating the other way and add up:</p>
+
+<div class="mathblock">
+X(ω) = <span class="op">Σ</span><sub>n=0</sub><sup>N−1</sup> x[n] e<sup>−jωn</sup>
+<span class="lbl">an inner product between x and the probe e<sup>jωn</sup> (the conjugate is the minus sign)</span>
+</div>
+
+<p>Why it works: suppose <span class="math">x[n] = c·e<sup>jω<sub>0</sub>n</sup></span>. Then each term is
+<span class="math">c·e<sup>j(ω<sub>0</sub> − ω)n</sup></span>. If <span class="math">ω = ω<sub>0</sub></span>, every
+term equals <span class="math">c</span> and the sum is <span class="math">N·c</span>: it grows with N and carries
+the phasor. If <span class="math">ω ≠ ω<sub>0</sub></span>, the terms are points spinning around the circle; they
+point in all directions and largely cancel. The exact sum is a geometric series:</p>
+
+<div class="mathblock">
+<span class="op">Σ</span><sub>n=0</sub><sup>N−1</sup> e<sup>jΔn</sup> = <span class="frac"><span class="n">1 − e<sup>jΔN</sup></span><span class="d">1 − e<sup>jΔ</sup></span></span>,&nbsp;&nbsp;&nbsp; |·| = <span class="frac"><span class="n">|sin(ΔN/2)|</span><span class="d">|sin(Δ/2)|</span></span>
+<span class="lbl">Δ = ω<sub>0</sub> − ω. It is exactly 0 when ΔN is a non-zero multiple of 2π: whole numbers of turns cancel perfectly</span>
+</div>
+
+<p>That zero condition is the doorway to the DFT. If we only probe frequencies
+<span class="math">ω<sub>k</sub> = 2πk/N</span>, then for two different probes Δ·N = 2π(k − k′) is a multiple of
+2π and the sum is exactly zero. The N probes <span class="math">e<sup>j2πkn/N</sup></span> are <b>orthogonal</b>:
+each one has zero inner product with every other. Chapter 3 turns that into a change of basis.</p>
+
+<div class="box intuition">
+<span class="t">Why complex and not just cosines?</span>
+<p style="margin-bottom:0">Correlating with a real cosine alone gives an answer that depends on phase: a sine at
+the same frequency correlates to zero with a cosine. The complex probe correlates with the cosine
+(real part) and the sine (imaginary part) at once, so its magnitude is independent of phase and its angle
+<i>is</i> the phase. One complex number per frequency is the minimum that captures both amplitude and phase.</p>
+</div>
+
+<div class="example">
+<span class="t">Worked example: correlate a 4-sample signal with each probe</span>
+<p>N = 4, x = [1, 2, 0, −1]. The probes for k = 0, 1, 2, 3 are e<sup>−j2πkn/4</sup> = (−j)<sup>kn</sup>.</p>
+<div class="step"><div class="i">1</div><div>k = 0: probe [1, 1, 1, 1]. X[0] = 1 + 2 + 0 − 1 = <b>2</b> (the sum, i.e. N × the mean).</div></div>
+<div class="step"><div class="i">2</div><div>k = 1: probe [1, −j, −1, j]. X[1] = 1 − 2j + 0 − j = <b>1 − 3j</b>.</div></div>
+<div class="step"><div class="i">3</div><div>k = 2: probe [1, −1, 1, −1]. X[2] = 1 − 2 + 0 + 1 = <b>0</b>.</div></div>
+<div class="step"><div class="i">4</div><div>k = 3: probe [1, j, −1, −j]. X[3] = 1 + 2j + 0 + j = <b>1 + 3j</b>, the conjugate of X[1], as the symmetry for real signals predicts.</div></div>
+<p style="margin-bottom:0">This is <code>np.fft.fft([1, 2, 0, -1])</code> = [2, 1−3j, 0, 1+3j], asserted in <code>test_ch03_dft</code>.</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · correlation with a phasor">
+  <div class="qitem" data-answer="3">
+    <div class="qq">x[n] = cos(2π·3n/16) for n = 0…15. What is |X| at ω = 2π·5/16?</div>
+    <div class="opts"><div class="opt">8</div><div class="opt">16</div><div class="opt">About 1</div><div class="opt">Exactly 0</div></div>
+    <div class="expl"><b>Answer: 0.</b> Both components of the cosine (at ±3) differ from 5 by a whole number of cycles over N = 16, so each sum cancels exactly. 8 is the value at ω = 2π·3/16 (N/2 from the positive-frequency half). Near-zero but non-zero values happen only for probes between bins (Chapter 3, leakage).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why is the sum Σ x[n] e<sup>−jωn</sup> divided by N/2 to read a real sinusoid's amplitude A from it?</div>
+    <div class="opts"><div class="opt">Because a real cosine splits into two half-amplitude phasors, and the matching one sums to N·A/2</div><div class="opt">Because the probe has magnitude 1/2</div><div class="opt">Because only half the samples count</div><div class="opt">Because of Parseval's theorem</div></div>
+    <div class="expl"><b>Answer.</b> A cos(ωn + φ) = (A/2)e<sup>jφ</sup>e<sup>jωn</sup> + mirror. Correlating with e<sup>−jωn</sup> catches the (A/2) phasor N times: N·A/2. The probe has magnitude 1 and every sample counts. Parseval is about energy, not this normalisation.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">What does the angle of X(ω) tell you, for a signal that is a single sinusoid at ω on a bin?</div>
+    <div class="opts"><div class="opt">The frequency</div><div class="opt">The amplitude</div><div class="opt">The phase φ at n = 0</div><div class="opt">Nothing useful</div></div>
+    <div class="expl"><b>Answer: the phase.</b> Every term equals (A/2)e<sup>jφ</sup>, so the sum has angle φ. Frequency is which ω gave the large value; amplitude is the magnitude.</div>
+  </div>
+</div>
+
+<h2>1.4 · Instantaneous phase and frequency</h2>
+
+<p>Real speech is not a fixed sinusoid: pitch glides, formants move. The phasor picture still works locally.
+If a signal is <span class="math">A(n) cos(θ(n))</span> with slowly varying <span class="math">A</span> and
+<span class="math">θ</span>, its <b>instantaneous frequency</b> is the rate of change of the angle,
+<span class="math">ω(n) ≈ θ(n) − θ(n−1)</span>. To get <span class="math">θ(n)</span> from a real signal you
+need its imaginary partner, which the <b>analytic signal</b> provides: remove the negative-frequency half of the
+spectrum and double the positive half (<code>scipy.signal.hilbert</code>). The result is
+<span class="math">A(n)e<sup>jθ(n)</sup></span>, a phasor whose speed is the instantaneous frequency.</p>
+
+<div class="box gotcha">
+<span class="t">Phase wraps</span>
+<p style="margin-bottom:0"><code>np.angle</code> returns values in (−π, π]. A steadily increasing angle appears as
+a sawtooth that jumps by −2π. Differences of wrapped phase are meaningless until you unwrap
+(<code>np.unwrap</code>) or compute the difference as the angle of a product,
+∠(z<sub>n</sub> · conj(z<sub>n−1</sub>)), which never needs unwrapping. Phase-based spoofing features
+(group delay, instantaneous frequency, Chapter 6) live or die on this detail.</p>
+</div>
+
+<p>Why does this matter for deepfakes? Magnitude spectrograms throw phase away, and many vocoders reconstruct
+phase rather than modelling it (Griffin-Lim iterations, or a neural vocoder trained mostly on magnitude-based
+losses). The phase of a fake can therefore be locally inconsistent with its magnitude in ways a human barely hears
+but a phase feature can measure. Raw-waveform models (RawNet2, AASIST, SSL encoders) see phase implicitly, since
+the waveform contains it.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · phase in practice">
+  <div class="qitem" data-answer="1">
+    <div class="qq">Two consecutive analytic-signal samples are z<sub>1</sub> = e<sup>j3.0</sup> and z<sub>2</sub> = e<sup>−j3.0</sup>. np.angle gives 3.0 and −3.0. What is the instantaneous frequency?</div>
+    <div class="opts"><div class="opt">−6.0 rad/sample</div><div class="opt">About 0.283 rad/sample</div><div class="opt">0</div><div class="opt">6.0 rad/sample</div></div>
+    <div class="expl"><b>Answer: 0.283.</b> The angle of z<sub>2</sub>·conj(z<sub>1</sub>) = e<sup>−j6.0</sup> is −6.0 + 2π = 0.2832 rad. The naive difference −6.0 is a wrapping artifact; the phasor actually moved forward a little past ±π.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">A magnitude spectrogram is computed from a clip and then inverted with random phase. What has been destroyed?</div>
+    <div class="opts"><div class="opt">The frequency content</div><div class="opt">The loudness</div><div class="opt">The relative timing of components inside each frame, and the consistency between overlapping frames</div><div class="opt">Nothing: magnitude is all the information</div></div>
+    <div class="expl"><b>Answer.</b> Phase encodes where within a frame each component peaks and how frames line up. The magnitude (and so the frequency content and loudness) is kept by construction. Speech rebuilt this way sounds phasey and smeared, the classic Griffin-Lim artifact when iterations are few.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why does a real signal need an analytic signal to have a well-defined instantaneous phase?</div>
+    <div class="opts"><div class="opt">Real signals have no phase</div><div class="opt">The FFT only works on complex input</div><div class="opt">The Hilbert transform removes noise</div><div class="opt">A real cosine is two counter-rotating phasors; the angle of their sum is not a single rotation, so one must be removed</div></div>
+    <div class="expl"><b>Answer.</b> cos θ = (e<sup>jθ</sup> + e<sup>−jθ</sup>)/2 is a point oscillating on the real axis, not rotating. Removing the negative-frequency phasor leaves one rotation whose angle is θ. Real signals do have phase (of each component); the FFT accepts real input; the Hilbert transform is not a denoiser.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>A sinusoid is a rotating point: phasor <i>A e</i><sup><i>jφ</i></sup> (what) times <i>e</i><sup><i>jωn</i></sup> (how fast). A real cosine is two mirror phasors at ±ω.</li>
+<li>Same-frequency sinusoids add by adding phasors. A delay of d samples multiplies the phasor by <i>e</i><sup>−<i>jωd</i></sup>.</li>
+<li>Σ x[n] e<sup>−jωn</sup> measures the ω content: matching components add up, others spin and cancel. On the grid ω<sub>k</sub> = 2πk/N they cancel exactly.</li>
+<li>Phase wraps. Compare phases through products, not differences.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">1.1</span><span class="ti">Phasor arithmetic</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Write as a single sinusoid: (a) cos(ωn) − sin(ωn); (b) 2cos(ωn + π/3) + 2cos(ωn − π/3); (c) cos(ωn) + cos(ωn + 2π/3) + cos(ωn + 4π/3).</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>(a) Phasors 1 and +j (since −sin θ = cos(θ + π/2)): sum 1 + j, so √2 cos(ωn + π/4). (b) 2e<sup>jπ/3</sup> + 2e<sup>−jπ/3</sup>
+= 4cos(π/3) = 2: the result is 2cos(ωn). (c) Three unit phasors 120° apart sum to zero (they are the cube roots of
+unity): the result is 0 for all n. That is why balanced three-phase power has no neutral current.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">1.2</span><span class="ti">Build the DFT by hand</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Without <code>np.fft</code>, write <code>X[k] = Σ_n x[n] exp(-2j·π·k·n/N)</code> with two loops, then as one
+matrix product. Check against <code>np.fft.fft</code> on random input of length 12. What shape is the matrix?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<pre style="margin:.4rem 0"><code>n = np.arange(N)
+W = np.exp(-2j*np.pi*np.outer(n, n)/N)   # (N, N): row k is the conjugated probe for bin k
+X = W @ x                                # (N,) complex</code></pre>
+<p style="margin-bottom:0">The matrix is (N, N) = (12, 12), complex. It is <code>vdd.dsp.dft_matrix</code>. Chapter 3 shows W/√N is unitary.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">1.3</span><span class="ti">Predict, then measure: off-grid probes</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>N = 64, x = cos(2π·10.5·n/64). Predict |X(ω)| at ω = 2π·10/64 and 2π·11/64 relative to the on-grid
+peak N/2 = 32, using the geometric-series formula. Then compute it.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>For the positive-frequency phasor (amplitude 1/2), Δ = 2π·0.5/64, so |Σ| = |sin(ΔN/2)| / |sin(Δ/2)| = 1 / sin(π/128) = 40.75,
+times 1/2 = 20.37, about 64% of 32. Measured: 20.08 at k = 10 and 20.68 at k = 11; the mirror phasor at −10.5 adds a little at one and removes a little at the other. The energy that is missing at the
+two neighbours has leaked across all other bins. That is spectral leakage, the subject of Chapter 3.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">1.4</span><span class="ti">Instantaneous frequency of a chirp</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Generate a linear chirp from 200 to 2000 Hz over one second at 16 kHz
+(<code>scipy.signal.chirp</code>). Compute its analytic signal, then its instantaneous frequency in Hz with the
+product trick. Plot it against the true sweep. Where does it go wrong, and why?</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The estimate tracks the line closely in the middle and wobbles at the two ends, where the analytic signal (computed by
+an FFT that assumes the signal is periodic) suffers edge effects. Converting: f = ω·f<sub>s</sub>/(2π). Using
+<code>np.diff(np.angle(z))</code> without unwrapping produces spikes of about −f<sub>s</sub> wherever the angle wraps.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">1.5</span><span class="ti">Orthogonality, numerically</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Form the matrix W of Exercise 1.2 for N = 8 and compute W W<sup>H</sup> (H = conjugate transpose). What do you get, and what does it say about the probes?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>W W<sup>H</sup> = 8 I. Each probe has squared norm N = 8 with itself and zero inner product with every other. So W/√8 is
+unitary: its inverse is its conjugate transpose, which is the inverse DFT up to the 1/N factor.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>J. O. Smith, <a href="https://ccrma.stanford.edu/~jos/mdft/">Mathematics of the DFT</a>, chapters on complex numbers, phasors and sinusoids (free online, the best single source for this chapter).</li>
+<li>A. V. Oppenheim and R. W. Schafer, <i>Discrete-Time Signal Processing</i>, 3rd ed., chapter 2 (complex exponentials as eigenfunctions) and 12 (the Hilbert transform).</li>
+<li>L. Cohen, <i>Time-Frequency Analysis</i>, 1995, chapter 2 (instantaneous frequency and the analytic signal).</li>
+<li>Reference code: <code>vdd/dsp.py</code> (dft_matrix, dft) · tests: <code>tests/test_vdd.py</code> (test_ch03_dft).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("01");</script>
+</body>
+</html>

@@ -40,6 +40,13 @@ def test_ch00_decibels_and_bytes():
 
 def test_ch00_mulaw():
     assert list(mu_law_encode(np.array([0.0, 0.01, 0.1, 0.5, 1.0]))) == [128, 157, 203, 239, 255]
+    x0 = sample_sine(997, 48000, 48000)
+    got = []
+    for lvl in (0, -20, -40):
+        x = x0 * 10 ** (lvl / 20) * 0.999
+        got.append((sqnr_db(x, quantize(x, 8)), sqnr_db(x, mu_law_decode(mu_law_encode(x)))))
+    assert [round(u, 1) for u, _ in got] == [49.3, 29.7, 11.1]
+    assert [round(m, 1) for _, m in got] == [38.4, 37.5, 33.7]
 
 
 # ---------------------------------------------------------------- Ch 02
@@ -63,6 +70,14 @@ def test_ch03_dft():
     assert np.allclose(fft_radix2(r), np.fft.fft(r))
     assert bin_hz(1, 16000, 512) == 31.25
     assert fft_flops(512) == (262144, 2304.0) and close(262144 / 2304, 113.78)
+
+
+def test_ch03_far_leakage():
+    xs = sample_sine(1015.625, 16000, 512)
+    lv = {}
+    for nm, w in (("rect", np.ones(512)), ("hann", hann(512)), ("hamming", hamming(512))):
+        S = np.abs(np.fft.rfft(xs * w)); lv[nm] = 20 * np.log10(S[100] / S.max())
+    assert close(lv["rect"], -38.75) and close(lv["hamming"], -57.46) and close(lv["hann"], -117.25)
 
 
 def test_ch03_leakage():
@@ -111,6 +126,16 @@ def test_ch05_mel():
     assert np.allclose(deltas(np.arange(10.)[None, :] ** 2)[0, 2:8], [4, 6, 8, 10, 12, 14])
 
 
+def test_ch05_cepstrum_and_coverage():
+    m = np.linspace(0, hz_to_mel_htk(8000), 82); e = mel_to_hz_htk(m); c = e[1:-1]
+    assert (c >= 4000).sum() == 19
+    assert close(e[np.argmin(abs(c - 6800)) + 2] - e[np.argmin(abs(c - 6800))], 463.4, 0.1)
+    for f0, q in ((125, 128), (200, 80)):
+        y = source_filter_vowel(f0, [(700, 80), (1220, 90), (2600, 120)], 16000, 4000)
+        cep = np.fft.irfft(np.log(np.abs(np.fft.rfft(y[1000:1512] * hamming(512))) + 1e-10))
+        assert np.argmax(cep[40:300]) + 40 == q
+
+
 # ---------------------------------------------------------------- Ch 06
 def test_ch06_cqt():
     p = cqt_params(15.625, 8000, 96, 16000)
@@ -118,6 +143,15 @@ def test_ch06_cqt():
     assert p["Nk"][0] == 141312 and p["Nk"][-1] == 278
     X = cqt_naive(sample_sine(440, 16000, 8000), 16000, 110, 4000, 12, 512)
     assert X.shape == (63, 16) and np.argmax(np.abs(X[:, 8])) == 24
+
+
+def test_ch06_linear_vs_mel_and_cost():
+    e = mel_to_hz_htk(np.linspace(0, hz_to_mel_htk(8000), 22))
+    assert (e[1:-1] > 4000).sum() == 5 and close(e[-1] - e[-3], 1856.34)
+    assert (np.linspace(0, 8000, 22)[1:-1] > 4000).sum() == 10
+    p = cqt_params(15.625, 8000, 96, 16000)
+    assert p["Nk"].sum() == 19604249 and close(p["fk"][-1] / p["Q"], 57.55)
+    assert lfcc(np.random.default_rng(0).standard_normal(64600), win_length=320).shape == (20, 404)
 
 
 # ---------------------------------------------------------------- Ch 07

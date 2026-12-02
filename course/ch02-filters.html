@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 2 — Convolution, Filters and LTI Systems</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>2 · Convolution, Filters and LTI Systems</h1>
+<p class="lead">A microphone, a room, a vocal tract, a telephone line, a codec's pre-filter, the first layer of
+RawNet2 and every 1-D convolution in wav2vec 2.0 all do the same mathematical thing to a signal: they
+<b>convolve</b> it with a short sequence. This chapter derives convolution from two assumptions, shows that it
+acts on each sinusoid by scaling and rotating its phasor, and builds the filters audio pipelines actually use,
+including the pre-emphasis step at the front of MFCC and LFCC. It ends where neural networks begin: a
+convolutional layer is a bank of learned FIR filters.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch01-sinusoids.html">Ch&nbsp;01</a> &mdash; phasors; a delay is a phase shift<div class="sep"></div><span class="k">Leads to</span><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; the convolution theorem<br><a href="ch07-speech.html">Ch&nbsp;07</a> &mdash; the vocal tract as an IIR filter<br><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; Conv1d as a learned filter bank<div class="sep"></div><span class="k">Why this chapter</span>"Channel effects", "codec artifacts", "spectral envelope" and "SincNet" all mean "a filter did this". You need to know what a filter can and cannot do.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">A system that is <b>linear</b> (scaling and adding inputs scales and adds outputs) and
+<b>time-invariant</b> (delaying the input delays the output) is completely described by its response to a single
+unit impulse, <i>h</i>[<i>n</i>]. Its output for any input is the <b>convolution</b>
+<i>y</i>[<i>n</i>] = Σ<sub><i>k</i></sub> <i>h</i>[<i>k</i>] <i>x</i>[<i>n</i> − <i>k</i>]. Complex sinusoids pass
+through such a system unchanged in frequency, only multiplied by one complex number <i>H</i>(<i>e</i><sup><i>jω</i></sup>),
+the <b>frequency response</b>: its magnitude is the gain and its angle the phase shift at ω. <b>FIR</b> filters
+have finite <i>h</i>[<i>n</i>] and are always stable; <b>IIR</b> filters feed outputs back, and their poles create
+sharp resonances (formants are poles). Pre-emphasis, <i>y</i>[<i>n</i>] = <i>x</i>[<i>n</i>] − 0.97 <i>x</i>[<i>n</i> − 1],
+is a 2-tap FIR that tilts the spectrum up by about 6 dB per octave. A 1-D convolutional layer applies
+C<sub>out</sub> learned FIR filters to C<sub>in</sub> channels, and in PyTorch it is technically a correlation.</p>
+</div>
+
+<h2>2.1 · Two assumptions that force convolution</h2>
+
+<p>Write a system as an operator <span class="math">S</span> that turns an input sequence into an output sequence.
+Assume:</p>
+<ul>
+<li><b>Linearity</b>: <span class="math">S(a x<sub>1</sub> + b x<sub>2</sub>) = a S(x<sub>1</sub>) + b S(x<sub>2</sub>)</span>.</li>
+<li><b>Time invariance</b>: if <span class="math">S(x)[n] = y[n]</span>, then the input delayed by d gives the output delayed by d.</li>
+</ul>
+
+<p>Now decompose any input into scaled, shifted unit impulses (δ[n] = 1 at n = 0, else 0):
+<span class="math">x[n] = Σ<sub>k</sub> x[k] δ[n − k]</span>. Let <span class="math">h = S(δ)</span>, the
+<b>impulse response</b>. By time invariance <span class="math">S(δ[· − k]) = h[· − k]</span>; by linearity the
+output is the same weighted sum of those shifted responses:</p>
+
+<div class="mathblock">
+y[n] = <span class="op">Σ</span><sub>k</sub> x[k] h[n − k] = <span class="op">Σ</span><sub>k</sub> h[k] x[n − k] = (h ∗ x)[n]
+<span class="lbl">convolution: each output sample is a weighted sum of recent inputs, weights = the impulse response read backwards</span>
+</div>
+
+<p>Nothing else was assumed. Any LTI system, a room, a cable, a vowel's vocal tract over a short stretch, is a
+convolution, and one sequence <span class="math">h</span> tells you everything about it.</p>
+
+<div class="example">
+<span class="t">Worked example: convolve by hand</span>
+<p>x = [1, 2, 3], h = [1, −1] (a first difference). Output length is 3 + 2 − 1 = 4.</p>
+<div class="step"><div class="i">1</div><div>y[0] = h[0]x[0] = 1.</div></div>
+<div class="step"><div class="i">2</div><div>y[1] = h[0]x[1] + h[1]x[0] = 2 − 1 = 1.</div></div>
+<div class="step"><div class="i">3</div><div>y[2] = h[0]x[2] + h[1]x[1] = 3 − 2 = 1.</div></div>
+<div class="step"><div class="i">4</div><div>y[3] = h[1]x[2] = −3. Result <b>[1, 1, 1, −3]</b> (<code>vdd.dsp.convolve</code>, checked against <code>np.convolve</code>). The difference filter turns a ramp into a constant, and the end of the signal into a large negative step.</div></div>
+</div>
+
+<h3>Lengths and edges</h3>
+
+<p>Full convolution of lengths N and L gives N + L − 1 samples. "Same" keeps N (centre-cropped); "valid" keeps
+only the N − L + 1 outputs where the filter fully overlaps the input. Neural network layers use "valid" plus
+optional padding, which gives the formula you will use for every Conv1d in this course (Chapter 11):</p>
+
+<div class="mathblock">
+N<sub>out</sub> = ⌊ (N + 2p − L) / s ⌋ + 1
+<span class="lbl">p zeros of padding on each side, stride s. With p = 0, s = 1 this is N − L + 1</span>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · convolution">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A room's impulse response is 0.4 s long at 16 kHz. A 4.0375 s clip (64,600 samples) is played in the room. How long is the full convolution output?</div>
+    <div class="opts"><div class="opt">64,600 samples</div><div class="opt">6,400 samples</div><div class="opt">70,999 samples</div><div class="opt">71,000 samples</div></div>
+    <div class="expl"><b>Answer: 70,999.</b> L = 0.4 × 16,000 = 6,400 taps; N + L − 1 = 64,600 + 6,400 − 1 = 70,999. The reverberant tail extends the clip by L − 1 samples. 64,600 is the "same" length; 71,000 forgets the −1.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Which system is NOT time-invariant?</div>
+    <div class="opts"><div class="opt">y[n] = n · x[n]</div><div class="opt">y[n] = x[n − 3]</div><div class="opt">y[n] = 0.5 x[n] + 0.5 x[n − 1]</div><div class="opt">y[n] = x[n] − 0.9 y[n − 1]</div></div>
+    <div class="expl"><b>Answer: n · x[n].</b> Its gain depends on absolute time, so delaying the input does not merely delay the output. A delay, a moving average and a fixed recursive filter all have coefficients that do not depend on n.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Two LTI systems with impulse responses h<sub>1</sub> and h<sub>2</sub> are connected in series. Which is true?</div>
+    <div class="opts"><div class="opt">The order matters</div><div class="opt">The combined impulse response is h<sub>1</sub> + h<sub>2</sub></div><div class="opt">The combined system is no longer LTI</div><div class="opt">The combined impulse response is h<sub>1</sub> ∗ h<sub>2</sub>, and the order does not matter</div></div>
+    <div class="expl"><b>Answer.</b> Convolution is associative and commutative: (x ∗ h<sub>1</sub>) ∗ h<sub>2</sub> = x ∗ (h<sub>1</sub> ∗ h<sub>2</sub>) = x ∗ (h<sub>2</sub> ∗ h<sub>1</sub>). Sum is for systems in parallel. Cascades of LTI systems stay LTI, which is why microphone, room and codec pre-filter combine into one "channel" response.</div>
+  </div>
+</div>
+
+<h2>2.2 · Sinusoids in, the same sinusoids out: the frequency response</h2>
+
+<p>Feed a complex sinusoid <span class="math">x[n] = e<sup>jωn</sup></span> into a convolution:</p>
+
+<div class="mathblock">
+y[n] = <span class="op">Σ</span><sub>k</sub> h[k] e<sup>jω(n−k)</sup> = e<sup>jωn</sup> · <span class="op">Σ</span><sub>k</sub> h[k] e<sup>−jωk</sup> = H(e<sup>jω</sup>) · e<sup>jωn</sup>
+<span class="lbl">the output is the input times ONE complex number: complex exponentials are eigenfunctions of LTI systems</span>
+</div>
+
+<p><span class="math">H(e<sup>jω</sup>) = Σ<sub>k</sub> h[k] e<sup>−jωk</sup></span> is the <b>frequency
+response</b>. In phasor language: the system multiplies the phasor of each frequency by
+<span class="math">H</span>, which scales its amplitude by |H| (the <b>magnitude response</b>, usually in dB) and
+rotates its phase by ∠H (the <b>phase response</b>). Frequencies never mix; a filter can only reweight and
+re-phase what is already there. Something that creates new frequencies (clipping, a non-linear codec, a
+vocoder's upsampling layers, Chapter 8) is not LTI.</p>
+
+<p>Look at the formula for H again: it is the inner product of Chapter 1 applied to <span class="math">h</span>.
+<b>The frequency response is the Fourier transform of the impulse response.</b></p>
+
+<div class="example">
+<span class="t">Worked example: the 4-point moving average</span>
+<p>h = [¼, ¼, ¼, ¼]. H(e<sup>jω</sup>) = ¼(1 + e<sup>−jω</sup> + e<sup>−j2ω</sup> + e<sup>−j3ω</sup>).</p>
+<div class="step"><div class="i">1</div><div>ω = 0 (DC): H = ¼ · 4 = <b>1</b>. A constant passes unchanged.</div></div>
+<div class="step"><div class="i">2</div><div>ω = π/2 (f<sub>s</sub>/4, 4 kHz at 16 kHz): the terms are 1, −j, −1, j, which sum to <b>0</b>. A sinusoid with period 4 samples averages to zero over 4 samples.</div></div>
+<div class="step"><div class="i">3</div><div>ω = π (Nyquist): terms 1, −1, 1, −1 sum to <b>0</b>. So this smoother has exact nulls at 4 and 8 kHz and is a crude low-pass filter (<code>test_ch02_convolution_and_filters</code>).</div></div>
+</div>
+
+<h3>Linear phase, delay and group delay</h3>
+
+<p>A pure delay <span class="math">h = δ[n − d]</span> has <span class="math">H = e<sup>−jωd</sup></span>: gain 1,
+phase −ωd, a straight line in ω with slope −d. Any FIR filter whose taps are symmetric about their centre has
+this <b>linear phase</b> with d = (L − 1)/2: it delays all frequencies equally and so does not distort a waveform's
+shape. The general measure is the <b>group delay</b>, <span class="math">τ(ω) = −d∠H/dω</span>, in samples. It
+is constant for linear-phase filters and varies sharply near the resonances of IIR filters.</p>
+
+<h2>2.3 · FIR and IIR filters, poles and zeros</h2>
+
+<p>An <b>FIR</b> (finite impulse response) filter computes each output from a finite window of inputs. An
+<b>IIR</b> (infinite impulse response) filter also feeds back past <b>outputs</b>:</p>
+
+<div class="mathblock">
+a<sub>0</sub> y[n] = <span class="op">Σ</span><sub>k=0</sub><sup>P</sup> b<sub>k</sub> x[n − k] − <span class="op">Σ</span><sub>k=1</sub><sup>Q</sup> a<sub>k</sub> y[n − k]
+&nbsp;&nbsp;⟹&nbsp;&nbsp;
+H(e<sup>jω</sup>) = <span class="frac"><span class="n">Σ b<sub>k</sub> e<sup>−jωk</sup></span><span class="d">Σ a<sub>k</sub> e<sup>−jωk</sup></span></span>
+<span class="lbl">vdd/dsp.py: iir_filter, freq_response. FIR is the special case a = [1]</span>
+</div>
+
+<p>The feedback is <b>state</b>. To compute y[n] you must remember the last Q outputs: an IIR filter is a
+recurrent system with a state vector of size Q. Keep this in mind; Chapter 20's state space models are exactly
+this idea with a learned, input-dependent recurrence.</p>
+
+<div class="example">
+<span class="t">Worked example: a one-pole smoother, state made explicit</span>
+<p>y[n] = 0.1 x[n] + 0.9 y[n − 1]. The state is one number, y[n − 1], initially 0. Input: a unit impulse.</p>
+<div class="step"><div class="i">1</div><div>n = 0: state 0 → y = 0.1·1 + 0 = <b>0.1</b>; new state 0.1.</div></div>
+<div class="step"><div class="i">2</div><div>n = 1: y = 0 + 0.9·0.1 = <b>0.09</b>; n = 2: 0.081; n = 3: 0.0729; n = 4: 0.06561. The impulse response is 0.1·0.9<sup>n</sup>, infinitely long, as the name says.</div></div>
+<div class="step"><div class="i">3</div><div>DC gain: H(e<sup>j0</sup>) = 0.1 / (1 − 0.9) = <b>1</b>. Every input is remembered with weight 0.9<sup>age</sup>: the half-life is ln 0.5 / ln 0.9 = 6.58 samples. Chapter 20's SSM widget shows the same curve with a learnable decay.</div></div>
+</div>
+
+<h3>Poles make resonances</h3>
+
+<p>Replace <span class="math">e<sup>jω</sup></span> by a general complex <span class="math">z</span> and H becomes a
+ratio of polynomials in <span class="math">z<sup>−1</sup></span> (the z-transform). Roots of the numerator are
+<b>zeros</b> (H = 0 there), roots of the denominator are <b>poles</b> (H blows up). Evaluating on the unit circle
+gives the frequency response, so a zero on the circle at angle ω<sub>0</sub> kills that frequency, and a pole
+just inside the circle at angle ω<sub>0</sub> makes a sharp peak there. The pole's distance from the circle sets
+the peak's width: radius <span class="math">r = e<sup>−π·BW/f<sub>s</sub></sup></span> gives a −3 dB bandwidth of
+about BW Hz. A filter is stable only if every pole has |z| &lt; 1.</p>
+
+<div class="example">
+<span class="t">Worked example: a formant resonator at 700 Hz</span>
+<p>The first formant of an open vowel like /a/ is near 700 Hz with a bandwidth near 80 Hz. Build it with a conjugate pole pair.</p>
+<div class="step"><div class="i">1</div><div>r = e<sup>−π·80/16000</sup> = 0.98441; θ = 2π·700/16000 = 0.27489 rad.</div></div>
+<div class="step"><div class="i">2</div><div>Denominator (1 − re<sup>jθ</sup>z<sup>−1</sup>)(1 − re<sup>−jθ</sup>z<sup>−1</sup>) = 1 − 2r cos θ · z<sup>−1</sup> + r² z<sup>−2</sup>, so a = [1, −1.89491, 0.96907]. Numerator b = [1 − r] = [0.01559] for scale.</div></div>
+<div class="step"><div class="i">3</div><div>Gain: at 0 Hz |H| = 0.210 (−13.5 dB), at 700 Hz 1.856 (+5.4 dB), at 1400 Hz 0.072 (−22.9 dB). A 2-coefficient recursion produces a peak almost 19 dB above its surroundings one octave away. Chapter 7 cascades three of these to synthesise a vowel, and recovers the formants with LPC.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · frequency response">
+  <div class="qitem" data-answer="1">
+    <div class="qq">A filter has H(e<sup>jω</sup>) = 0.5 e<sup>−j1.2</sup> at ω = 0.3. The input is 2cos(0.3n). What is the output?</div>
+    <div class="opts"><div class="opt">cos(0.6n − 1.2)</div><div class="opt">cos(0.3n − 1.2)</div><div class="opt">0.5 cos(0.3n)</div><div class="opt">2cos(0.3n − 0.36)</div></div>
+    <div class="expl"><b>Answer: cos(0.3n − 1.2).</b> Amplitude 2 × 0.5 = 1, phase shifted by −1.2 rad, frequency unchanged (LTI systems never move frequencies). For a real filter the −ω component gets the conjugate response, so the real output is exactly this.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why is an FIR filter always stable, while an IIR filter may not be?</div>
+    <div class="opts"><div class="opt">FIR filters have smaller coefficients</div><div class="opt">IIR filters are non-linear</div><div class="opt">FIR filters have linear phase</div><div class="opt">An FIR output is a finite weighted sum of bounded inputs; an IIR output feeds back, and a pole with |z| ≥ 1 makes the feedback grow without bound</div></div>
+    <div class="expl"><b>Answer.</b> Bounded input times finite taps gives bounded output. Feedback multiplies the state by the pole each step; |pole| &gt; 1 means growth. Coefficient size alone does not decide stability, IIR filters are linear, and only symmetric FIRs have linear phase.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A conjugate pole pair is moved from radius 0.95 to 0.99 at the same angle. What happens to the resonance?</div>
+    <div class="opts"><div class="opt">It becomes narrower and taller</div><div class="opt">It moves to a higher frequency</div><div class="opt">It becomes wider</div><div class="opt">The filter becomes unstable</div></div>
+    <div class="expl"><b>Answer.</b> Bandwidth ≈ −ln(r)·f<sub>s</sub>/π: 0.95 → 261 Hz, 0.99 → 51 Hz at 16 kHz. Closer to the unit circle means a sharper, higher peak. Frequency is set by the angle. Stability is lost only at r ≥ 1.</div>
+  </div>
+</div>
+
+<h2>2.4 · Pre-emphasis: the first operation in MFCC and LFCC</h2>
+
+<p>Voiced speech has a spectrum that falls by roughly 12 dB per octave from the glottal source, partly
+compensated by about +6 dB per octave from radiation at the lips, for a net tilt of about −6 dB per octave.
+Most cepstral front ends (Chapters 5, 6) first flatten that tilt with a one-zero filter:</p>
+
+<div class="mathblock">
+y[n] = x[n] − α x[n − 1],&nbsp;&nbsp; α = 0.97 &nbsp;&nbsp;⟹&nbsp;&nbsp; |H(e<sup>jω</sup>)| = |1 − 0.97 e<sup>−jω</sup>|
+<span class="lbl">a zero at z = 0.97, just inside the circle at angle 0: a deep notch at DC, rising towards Nyquist</span>
+</div>
+
+<div class="tw">
+<table>
+<thead><tr><th class="num">frequency at 16 kHz</th><th class="num">0 Hz</th><th class="num">100 Hz</th><th class="num">1 kHz</th><th class="num">4 kHz</th><th class="num">8 kHz</th></tr></thead>
+<tbody><tr><td class="num">gain (dB)</td><td class="num">−30.46</td><td class="num">−26.21</td><td class="num">−8.28</td><td class="num">+2.88</td><td class="num">+5.89</td></tr></tbody>
+</table>
+</div>
+<p class="tiny">Computed with <code>freq_response(np.array([1, -0.97]), None, w)</code>; asserted in <code>test_ch02_convolution_and_filters</code>.
+Between 1 and 4 kHz the gain rises by 11.2 dB over two octaves, close to the 6 dB per octave of a differentiator.</p>
+
+<p>Pre-emphasis matters for detection in a specific way: it <b>raises the high-frequency band</b> relative to the
+low band before features are computed, so any feature built afterwards (MFCC, LFCC, CQCC) weighs the 4–8 kHz
+region more heavily. Chapter 6 shows that this is exactly the region where many spoofing artifacts are, which is one
+reason linear-frequency features beat mel features on ASVspoof.</p>
+
+<h2>2.5 · From filters to convolutional layers</h2>
+
+<p>A 1-D convolutional layer in PyTorch, <code>nn.Conv1d(C_in, C_out, kernel_size=L)</code>, holds a weight tensor
+of shape <span class="shp">(<b data-axis="feat">C_out</b>, <b data-axis="feat">C_in</b>, L)</span>. For each output
+channel it applies one FIR filter of length L to every input channel and sums the results:</p>
+
+<div class="mathblock">
+y[c<sub>o</sub>, n] = b[c<sub>o</sub>] + <span class="op">Σ</span><sub>c<sub>i</sub></sub> <span class="op">Σ</span><sub>k=0</sub><sup>L−1</sup> W[c<sub>o</sub>, c<sub>i</sub>, k] · x[c<sub>i</sub>, n·s + k]
+<span class="lbl">note x[n + k], not x[n − k]: deep learning "convolution" is cross-correlation (the kernel is not flipped)</span>
+</div>
+
+<p>The missing flip changes nothing about what a layer can learn (it would simply learn the flipped kernel), but it
+matters when you load a designed filter into a Conv1d: reverse it first, or its phase response is mirrored.</p>
+
+<pre><code>import torch, torch.nn as nn
+x = torch.randn(8, 1, 64600)                 # (B, C_in, N): one mono channel
+conv = nn.Conv1d(1, 70, kernel_size=129)     # weight (70, 1, 129): 70 FIR filters of 129 taps
+y = conv(x)                                  # (B, 70, 64472): 64600 - 129 + 1 = 64472
+# AASIST's first layer is exactly this shape, with the 70 filters FIXED to mel-spaced
+# band-pass sinc filters instead of learned (Chapter 11, Chapter 17).</code></pre>
+
+<p>So the first layer of a raw-waveform model is a filter bank, and Chapter 11's SincNet constrains each filter
+to an ideal band-pass with two learnable cut-off frequencies. The wav2vec 2.0 feature encoder (Chapter 13) is a
+stack of seven such layers with strides, which is a filter bank followed by repeated filtering and decimation:
+the same structure as a multirate DSP pipeline, learned end to end.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · pre-emphasis and conv layers">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A detector computes LFCC after pre-emphasis with α = 0.97. A spoof has a 20 dB stronger artifact at 7 kHz than at 500 Hz in the raw signal. After pre-emphasis, the 7 kHz artifact relative to the 500 Hz region is:</div>
+    <div class="opts"><div class="opt">Unchanged</div><div class="opt">Weakened</div><div class="opt">Strengthened by roughly 20 dB</div><div class="opt">Removed</div></div>
+    <div class="expl"><b>Answer: strengthened.</b> The pre-emphasis gain is −14.2 dB at 500 Hz and +5.7 dB at 7 kHz, so their difference grows by 19.9 dB. LTI filters never remove a component at a frequency where |H| &gt; 0, and the high band is boosted, not cut.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">nn.Conv1d(64, 128, kernel_size=3, stride=2, padding=1) is applied to (B, 64, 201). Output shape?</div>
+    <div class="opts"><div class="opt">(B, 128, 201)</div><div class="opt">(B, 128, 101)</div><div class="opt">(B, 128, 100)</div><div class="opt">(B, 64, 101)</div></div>
+    <div class="expl"><b>Answer: (B, 128, 101).</b> ⌊(201 + 2 − 3)/2⌋ + 1 = ⌊200/2⌋ + 1 = 101. Stride 1 would keep 201; 100 forgets the +1; the channel count becomes C<sub>out</sub> = 128.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">How many weights does nn.Conv1d(1, 70, 129) have, including bias?</div>
+    <div class="opts"><div class="opt">129</div><div class="opt">9,030</div><div class="opt">9,100</div><div class="opt">9,100 (9,030 weights + 70 biases)</div></div>
+    <div class="expl"><b>Answer.</b> 70 × 1 × 129 = 9,030 weights plus 70 biases = 9,100. (In AASIST these 70 filters are fixed sinc band-passes and are not trainable parameters at all, Chapter 17.)</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>LTI ⟺ convolution with h. A cascade of LTI systems (mic, room, codec pre-filter) is one convolution.</li>
+<li>H(e<sup>jω</sup>) = Σ h[k] e<sup>−jωk</sup> multiplies each phasor: gain |H|, phase ∠H. LTI systems never create frequencies.</li>
+<li>FIR: finite memory, always stable. IIR: feedback state, poles near the unit circle make narrow resonances (formants).</li>
+<li>Pre-emphasis tilts +6 dB/octave, emphasising the 4–8 kHz band where artifacts live.</li>
+<li>Conv1d weight <span class="shp">(<b data-axis="feat">C_out</b>, <b data-axis="feat">C_in</b>, L)</span> is a bank of FIR filters; output length ⌊(N + 2p − L)/s⌋ + 1.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">2.1</span><span class="ti">Convolution three ways</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement convolution (a) with two loops, (b) as a matrix product with a Toeplitz matrix of shape (N + L − 1, N),
+(c) with <code>torch.nn.functional.conv1d</code>. Make (c) agree with (a); what do you have to do to the kernel and
+the padding?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>(b) Column k of the matrix is h placed starting at row k. (c) conv1d correlates, so pass the flipped kernel
+<code>h.flip(-1)</code>, and pad L − 1 zeros on both sides to get the full length: <code>F.conv1d(x[None,None], h.flip(-1)[None,None], padding=L-1)</code>.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">2.2</span><span class="ti">Design a notch</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Mains hum at 50 Hz contaminates a 16 kHz recording. Design a 3-tap FIR with zeros exactly on the unit circle at
+±50 Hz. Write h, check |H| at 50 Hz is 0, and report the gain at 1 kHz. Then add poles at radius 0.99 at the same
+angle and report both gains again.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>θ = 2π·50/16000 = 0.019635. h = [1, −2cos θ, 1] = [1, −1.999229, 1]. The FIR notch is extremely wide: its gain at
+1 kHz is only 0.152 (−16.4 dB), so it damages speech. Adding poles r = 0.99 at the same
+angle (a = [1, −2r cos θ, r²]) narrows the notch to a few Hz and brings the 1 kHz gain back to 1.009 (+0.08 dB). Compute
+both with <code>freq_response</code>. This is why notch filters are IIR.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">2.3</span><span class="ti">Predict, then measure: pre-emphasis on a spectrogram</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Take a speech clip, compute its average power spectrum before and after pre-emphasis (α = 0.97). Predict the
+difference curve in dB from the table in §2.4, then measure it.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The difference curve is exactly 20 log<sub>10</sub>|1 − 0.97e<sup>−jω</sup>|, independent of the speech, because
+pre-emphasis is LTI and spectra of filtered signals are the input spectrum times |H|². Any deviation comes from
+frame-edge effects and is tiny.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">2.4</span><span class="ti">Group delay near a formant</span><span class="lvl">exploration</span></div>
+<div class="eb"><p>For the 700 Hz resonator of §2.3, compute the phase response on a fine grid, unwrap it, differentiate
+numerically, and plot the group delay in milliseconds from 0 to 2 kHz. Where is it largest, and by how much?</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The group delay peaks sharply at the resonance, at roughly 1/(π·BW) ≈ 4 ms for BW = 80 Hz (measured: 3.92 ms, 62.7 samples, at 700 Hz), and
+is small elsewhere. Group-delay features (Chapter 6) are peaky at formants for the same reason, which makes them
+informative and also noisy.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">2.5</span><span class="ti">Cost of filtering</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>AASIST's first layer convolves a 64,600-sample input with 70 filters of 129 taps. (a) How many multiply-adds
+per clip? (b) The same via FFT convolution (one FFT of size 65,536 for the input, 70 for the filters, 70 products,
+70 inverse FFTs; take 5N log<sub>2</sub>N real flops per FFT)? (c) Which wins and why does it not matter much here?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>(a) 70 × 64,472 × 129 = 5.82 × 10<sup>8</sup> MACs. (b) 141 FFTs × 5 × 65,536 × 16 = 7.39 × 10<sup>8</sup> flops plus
+70 × 65,536 complex products (about 2.8 × 10<sup>7</sup>), so about 7.7 × 10<sup>8</sup> flops. (c) Direct (≈1.16 × 10<sup>9</sup> flops
+counting a MAC as 2) and FFT are within 1.5× of each other at L = 129; FFT convolution only wins clearly for long
+kernels. On a GPU the direct form is also better parallelised, so frameworks use it.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>A. V. Oppenheim and R. W. Schafer, <i>Discrete-Time Signal Processing</i>, 3rd ed., chapters 2 (LTI systems), 3 (z-transform) and 5 (frequency response, group delay).</li>
+<li>J. O. Smith, <a href="https://ccrma.stanford.edu/~jos/filters/">Introduction to Digital Filters</a> (free online): poles, zeros, resonators, one-pole and two-pole filters.</li>
+<li>L. R. Rabiner and R. W. Schafer, <i>Theory and Applications of Digital Speech Processing</i>, 2010, chapter 5 (pre-emphasis and the speech spectrum tilt).</li>
+<li>PyTorch documentation, <a href="https://pytorch.org/docs/stable/generated/torch.nn.Conv1d.html">torch.nn.Conv1d</a> (the output-length formula and the cross-correlation convention).</li>
+<li>Reference code: <code>vdd/dsp.py</code> (convolve, freq_response, iir_filter, preemphasis) · tests: <code>tests/test_vdd.py</code> (test_ch02_convolution_and_filters).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("02");</script>
+</body>
+</html>

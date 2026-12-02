@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 0 — Sound, Sampling and Quantization</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>0 · Sound, Sampling and Quantization</h1>
+<p class="lead">A microphone produces a voltage that varies continuously in time and can take any value. A
+computer stores a finite list of integers. Two decisions turn one into the other: <b>how often to measure</b>
+(sampling) and <b>how finely to round each measurement</b> (quantization). Both throw information away, and
+both leave fingerprints. This chapter derives exactly what is lost, because a deepfake detector is, in the
+end, a machine for noticing which fingerprints are present.</p>
+
+<div class="mn orient"><span class="k">Builds on</span>Nothing. School algebra and the cosine function.<div class="sep"></div><span class="k">Leads to</span><a href="ch01-sinusoids.html">Ch&nbsp;01</a> &mdash; why sinusoids are the right basis<br><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; the spectrum of a sampled signal<div class="sep"></div><span class="k">Why this chapter</span>Every model in this course starts from a tensor of shape (B, N) of 16 kHz samples. This chapter is what those numbers mean.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">Sound is a pressure wave; a microphone turns it into a voltage <i>x(t)</i>. Sampling
+keeps <i>x(nT<sub>s</sub>)</i> for integer <i>n</i>, with sampling rate <i>f<sub>s</sub></i> = 1/<i>T<sub>s</sub></i>.
+A sampled signal can only represent frequencies below the <b>Nyquist frequency</b> <i>f<sub>s</sub></i>/2; anything
+above it <b>aliases</b>, folding down onto a lower frequency that is indistinguishable from the original. Quantization
+rounds each sample to one of 2<sup>b</sup> levels, adding noise whose power falls by <b>6.02 dB per bit</b>
+(6.02<i>b</i> + 1.76 dB for a full-scale sine). Speech models almost all run at 16 kHz with 16-bit samples,
+converted to float32 in [−1, 1), so they see nothing above 8 kHz. Resampling, codecs and the generator's own
+output rate all leave traces in exactly these two places: the band edge and the noise floor.</p>
+</div>
+
+<h2>0.1 · From pressure to a list of numbers</h2>
+
+<p>Sound in air is a small, fast variation of pressure around atmospheric pressure. A microphone diaphragm
+moves with it, and the electronics turn that motion into a voltage proportional to the pressure deviation. Call
+it <span class="math">x(t)</span>, a real-valued function of continuous time <span class="math">t</span> in
+seconds. It is positive when the air is compressed, negative when it is rarefied, and zero on average.</p>
+
+<p>An <b>analog-to-digital converter</b> (ADC) does two things to <span class="math">x(t)</span>:</p>
+<ol>
+<li><b>Sampling</b>: it measures the voltage at evenly spaced instants
+<span class="math">t = nT<sub>s</sub></span>, <span class="math">n = 0, 1, 2, …</span> The spacing
+<span class="math">T<sub>s</sub></span> is the sampling period; its inverse
+<span class="math">f<sub>s</sub> = 1/T<sub>s</sub></span> is the <b>sampling rate</b> in samples per second (Hz).</li>
+<li><b>Quantization</b>: it rounds each measurement to the nearest of a finite set of levels and stores the
+level's index as an integer with <span class="math">b</span> bits.</li>
+</ol>
+
+<div class="mathblock">
+x[n] = Q( x(n T<sub>s</sub>) ),&nbsp;&nbsp;&nbsp; n = 0, 1, …, N − 1
+<span class="lbl">square brackets mean a discrete-time sequence; round brackets mean continuous time</span>
+</div>
+
+<p>The result is a one-dimensional array. In code it has shape
+<span class="shp">(<b data-axis="time">N</b>,)</span>, and a mini-batch of clips has shape
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">N</b>)</span>. The time axis is the only axis
+a raw waveform has; everything else in this course (frequency bins, channels, heads) is created by
+computation.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>Where you meet it</th><th class="num">f<sub>s</sub></th><th class="num">bits</th><th>Why that rate</th></tr></thead>
+<tbody>
+<tr><td>Telephone (narrowband)</td><td class="num">8 kHz</td><td class="num">8 (μ-law)</td><td>speech intelligibility needs roughly 300–3400 Hz</td></tr>
+<tr><td><b>Speech models</b>: wav2vec 2.0, XLS-R, HuBERT, WavLM, MMS; ASVspoof</td><td class="num"><b>16 kHz</b></td><td class="num">16</td><td>covers the speech band to 8 kHz at a quarter of CD's data rate</td></tr>
+<tr><td>CD audio</td><td class="num">44.1 kHz</td><td class="num">16</td><td>human hearing reaches about 20 kHz</td></tr>
+<tr><td>Video, studio, many TTS vocoders</td><td class="num">22.05, 24, 48 kHz</td><td class="num">16–24</td><td>generator output rates; detectors resample to 16 kHz</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="example">
+<span class="t">Worked example: how much data is one training crop?</span>
+<div class="step"><div class="i">1</div><div>AASIST and most XLS-R detectors train on crops of <b>64,600 samples</b>. At
+16,000 samples per second that is 64,600 / 16,000 = <b>4.0375 s</b> of audio.</div></div>
+<div class="step"><div class="i">2</div><div>Stored as 16-bit PCM, each sample is 2 bytes: 64,600 × 2 = 129,200 bytes.
+One second of 16 kHz 16-bit mono is 16,000 × 2 = 32,000 bytes, a bit rate of 256 kbit/s.</div></div>
+<div class="step"><div class="i">3</div><div>Loaded for a model it becomes float32 (4 bytes each): a batch of 32 crops is a
+tensor of shape <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">N</b>)</span> = (32, 64600), holding
+32 × 64,600 × 4 = 8,268,800 bytes, about 8.3 MB. That is tiny next to the activations of the encoder it feeds
+(Chapter 16).</div></div>
+</div>
+
+<h2>0.2 · Sampling a sinusoid</h2>
+
+<p>The simplest signal to reason about is a cosine of frequency <span class="math">f</span> Hz:
+<span class="math">x(t) = A cos(2πft + φ)</span>. Chapter 1 explains why every signal can be built from these;
+for now take it as the test signal. Sampling it gives</p>
+
+<div class="mathblock">
+x[n] = A cos(2π f n T<sub>s</sub> + φ) = A cos(2π (f / f<sub>s</sub>) n + φ) = A cos(ω n + φ),&nbsp;&nbsp; ω = 2π f / f<sub>s</sub>
+<span class="lbl">ω is the digital frequency in radians per sample; only the RATIO f / f<sub>s</sub> survives sampling</span>
+</div>
+
+<p>That last observation is the whole story of aliasing. After sampling there is no "seconds" any more, only
+"samples". The sequence depends on <span class="math">f</span> only through
+<span class="math">ω = 2πf/f<sub>s</sub></span>. Two different analog frequencies that produce the same
+<span class="math">ω</span> (up to the symmetries of the cosine) produce <b>identical sample sequences</b>, and
+nothing done after the ADC can tell them apart.</p>
+
+<h3>Which frequencies collide</h3>
+
+<p>Two facts about the cosine, both exact for integer <span class="math">n</span>:</p>
+<ol>
+<li><b>Periodicity in ω.</b> cos((ω + 2πm)n + φ) = cos(ωn + 2πmn + φ) = cos(ωn + φ), because 2πmn is a whole
+number of turns. In Hz: <span class="math">f</span> and <span class="math">f + m·f<sub>s</sub></span> give the same samples.</li>
+<li><b>Evenness.</b> cos(−θ) = cos(θ), so a cosine at <span class="math">−f</span> (with phase −φ) equals one at
+<span class="math">f</span>. Combined with (1): <span class="math">f</span> and <span class="math">f<sub>s</sub> − f</span> give the same samples (up to the sign of the phase).</li>
+</ol>
+
+<p>So every frequency folds into the band <span class="math">[0, f<sub>s</sub>/2]</span>. The recipe for the
+<b>apparent</b> frequency of a real sinusoid:</p>
+
+<div class="mathblock">
+r = f mod f<sub>s</sub>,&nbsp;&nbsp;&nbsp; f<sub>alias</sub> = min(r, f<sub>s</sub> − r)
+<span class="lbl">vdd/dsp.py: alias_frequency. Unique only when f &lt; f<sub>s</sub>/2, the Nyquist frequency</span>
+</div>
+
+<div class="example">
+<span class="t">Worked example: four folds</span>
+<div class="step"><div class="i">1</div><div>f = 7 kHz, f<sub>s</sub> = 10 kHz: r = 7, min(7, 3) = <b>3 kHz</b>. A 7 kHz tone sampled at 10 kHz is recorded as a 3 kHz tone.</div></div>
+<div class="step"><div class="i">2</div><div>f = 9 kHz, f<sub>s</sub> = 16 kHz: r = 9, min(9, 7) = <b>7 kHz</b>.</div></div>
+<div class="step"><div class="i">3</div><div>f = 12 kHz, f<sub>s</sub> = 16 kHz: r = 12, min(12, 4) = <b>4 kHz</b>.</div></div>
+<div class="step"><div class="i">4</div><div>f = 25 kHz, f<sub>s</sub> = 16 kHz: r = 25 mod 16 = 9, min(9, 7) = <b>7 kHz</b>. Ultrasonic content can land in the middle of the speech band.</div></div>
+</div>
+
+<div data-viz="alias"></div>
+
+<h3>The sampling theorem, and why it needs a filter</h3>
+
+<p>The Nyquist–Shannon sampling theorem says: if <span class="math">x(t)</span> contains <b>no energy at or above
+f<sub>s</sub>/2</b>, the samples determine <span class="math">x(t)</span> exactly, and it can be rebuilt by
+summing one sinc pulse per sample:</p>
+
+<div class="mathblock">
+x(t) = <span class="op">Σ</span><sub>n</sub> x[n] · sinc( (t − nT<sub>s</sub>) / T<sub>s</sub> ),&nbsp;&nbsp;&nbsp; sinc(u) = sin(πu) / (πu)
+<span class="lbl">each sinc is 1 at its own sample instant and 0 at every other one, so the sum passes through every sample</span>
+</div>
+
+<p>The condition is the important part. Real sound has energy above 8 kHz (sibilants such as /s/ reach well past
+it). If you sample at 16 kHz without first removing that energy, it folds into the 0–8 kHz band and corrupts it
+permanently. So every ADC and every resampler applies a <b>low-pass anti-aliasing filter</b> before sampling or
+decimating. Its shape (where it starts to cut, how steep it is) differs between devices, libraries and generators,
+which makes the region just below the Nyquist frequency one of the places where recordings from different
+pipelines differ systematically.</p>
+
+<div class="box gotcha">
+<span class="t">Resampling is not slicing</span>
+<p style="margin-bottom:0">Converting 48 kHz audio to 16 kHz by keeping every third sample
+(<code>x[::3]</code>) skips the anti-aliasing filter: everything between 8 and 24 kHz folds into the speech band,
+no error is raised, and the audio sounds slightly harsh. Use a proper resampler
+(<code>scipy.signal.resample_poly(x, 1, 3)</code>, <code>torchaudio.functional.resample</code>,
+<code>librosa.resample</code>). Different resamplers use different filters, and a detector trained on audio from
+one pipeline can latch onto that difference instead of onto the speech (Chapter 22).</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · sampling">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A detector runs at f<sub>s</sub> = 16 kHz. A vocoder leaves a narrow artifact at 11 kHz, and the audio is downsampled with a good anti-aliasing filter. Where does the artifact appear in the detector's input?</div>
+    <div class="opts"><div class="opt">At 5 kHz (16 − 11)</div><div class="opt">At 11 kHz, unchanged</div><div class="opt">Nowhere: the filter removes it before decimation</div><div class="opt">At 3 kHz (11 − 8)</div></div>
+    <div class="expl"><b>Answer: nowhere.</b> 11 kHz is above the new Nyquist frequency of 8 kHz, and a correct resampler low-passes before decimating, so the artifact is removed. The 5 kHz answer is what happens <i>without</i> the filter (min(11, 16 − 11) = 5). It cannot stay at 11 kHz: no frequency above 8 kHz exists at 16 kHz sampling. 3 kHz is not a folding rule at all.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">Which two analog frequencies produce exactly the same samples at f<sub>s</sub> = 16 kHz (phase aside)?</div>
+    <div class="opts"><div class="opt">3 kHz and 6 kHz</div><div class="opt">3 kHz and 13 kHz</div><div class="opt">3 kHz and 11 kHz</div><div class="opt">3 kHz and 8 kHz</div></div>
+    <div class="expl"><b>Answer: 3 and 13 kHz.</b> 13 mod 16 = 13, min(13, 16 − 13) = 3. Also 19 kHz (= 3 + 16) and 29 kHz (= 13 + 16) give the same samples. 11 kHz folds to 5 kHz; 6 and 8 kHz are below or at Nyquist and are distinct.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why does the digital frequency ω = 2πf / f<sub>s</sub> carry no units?</div>
+    <div class="opts"><div class="opt">Because the cosine is dimensionless</div><div class="opt">Because f is always measured in kHz</div><div class="opt">It does: radians per second</div><div class="opt">Because the sample index n replaced time, so frequency is counted per sample, not per second</div></div>
+    <div class="expl"><b>Answer: per sample.</b> After sampling, time is an integer index. ω is radians per sample (a ratio of two rates, f and f<sub>s</sub>). The first option is true of cos's output, not of its argument's units; radians per second describes 2πf, the analog angular frequency.</div>
+  </div>
+</div>
+
+<h2>0.3 · Quantization: the 6 dB per bit rule, derived</h2>
+
+<p>An ADC with <span class="math">b</span> bits can output 2<sup>b</sup> distinct integers. For audio these are
+signed: a 16-bit sample is an <code>int16</code> in [−32768, 32767]. Libraries divide by 2<sup>b−1</sup> to get a
+float in [−1, 1): <code>x = x_int16 / 32768.0</code> (<code>int16_to_float</code>). The spacing between adjacent
+levels in that float scale is the <b>step size</b></p>
+
+<div class="mathblock">
+Δ = 2 / 2<sup>b</sup>
+<span class="lbl">the range [−1, 1) has length 2, cut into 2<sup>b</sup> equal steps; b = 16 gives Δ = 3.05 × 10<sup>−5</sup></span>
+</div>
+
+<p>Rounding to the nearest level makes an error <span class="math">e = x<sub>q</sub> − x</span> between −Δ/2 and
++Δ/2. For a signal that is busy (speech is), the error behaves like noise spread uniformly over that interval.
+The power (mean square) of a uniform variable on [−Δ/2, Δ/2] is</p>
+
+<div class="mathblock">
+P<sub>e</sub> = <span class="frac"><span class="n">1</span><span class="d">Δ</span></span> ∫<sub>−Δ/2</sub><sup>Δ/2</sup> e<sup>2</sup> de = <span class="frac"><span class="n">Δ<sup>2</sup></span><span class="d">12</span></span>
+<span class="lbl">the "Δ²/12" you will see in every quantization analysis</span>
+</div>
+
+<p>A full-scale sine of amplitude 1 has power <span class="math">P<sub>s</sub> = 1/2</span> (the mean of
+cos² is 1/2). The signal-to-quantization-noise ratio is</p>
+
+<div class="mathblock">
+SQNR = P<sub>s</sub> / P<sub>e</sub> = (1/2) / (Δ<sup>2</sup>/12) = 6 / Δ<sup>2</sup> = 6 · 4<sup>b</sup> / 4 = 1.5 · 4<sup>b</sup>
+<br>
+SQNR<sub>dB</sub> = 10 log<sub>10</sub>(1.5) + b · 20 log<sub>10</sub>(2) = <b>1.76 + 6.02 b</b>
+<span class="lbl">every extra bit halves Δ, quarters the noise power, and buys 6.02 dB</span>
+</div>
+
+<div class="tw">
+<table>
+<thead><tr><th class="num">bits</th><th class="num">levels</th><th class="num">theory (dB)</th><th class="num">measured, 997 Hz full-scale sine (dB)</th></tr></thead>
+<tbody>
+<tr><td class="num">8</td><td class="num">256</td><td class="num">49.93</td><td class="num">49.12</td></tr>
+<tr><td class="num">16</td><td class="num">65,536</td><td class="num">98.09</td><td class="num">98.06</td></tr>
+<tr><td class="num">24</td><td class="num">16,777,216</td><td class="num">146.26</td><td class="num">(below float64 test precision)</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Measured with <code>sqnr_db(x, quantize(x, b))</code> on one second at 48 kHz; asserted in
+<code>tests/test_vdd.py</code> (<code>test_ch00_sqnr</code>). At 8 bits the measured value falls short of theory
+because a sine at full scale touches the clipped top level and the "uniform error" assumption is only
+approximate when there are few levels.</p>
+
+<h3>Decibels, once and for all</h3>
+
+<p>A decibel is ten times the base-10 logarithm of a <b>power</b> ratio. Amplitude is the square root of power, so
+for an amplitude ratio the factor is 20:</p>
+
+<div class="mathblock">
+dB = 10 log<sub>10</sub>(P<sub>1</sub> / P<sub>0</sub>) = 20 log<sub>10</sub>(A<sub>1</sub> / A<sub>0</sub>)
+<span class="lbl">doubling power: +3.01 dB · doubling amplitude: +6.02 dB · ×10 amplitude: +20 dB</span>
+</div>
+
+<p>"dBFS" (decibels relative to full scale) uses the largest representable amplitude as the reference, so
+every real signal is at or below 0 dBFS. The 16-bit format spans 20 log<sub>10</sub>(65536) = 96.33 dB between
+one step and full scale.</p>
+
+<h3>Companding: μ-law</h3>
+
+<p>Telephone audio uses 8 bits, which uniform quantization would make noisy (about 50 dB SQNR at full scale, much
+less for quiet speech). <b>μ-law</b> spends the levels unevenly: it compresses with</p>
+
+<div class="mathblock">
+F(x) = sign(x) · ln(1 + μ|x|) / ln(1 + μ),&nbsp;&nbsp;&nbsp; μ = 255
+<span class="lbl">then quantizes F(x) uniformly to 8 bits. Small amplitudes get fine steps, large ones coarse steps</span>
+</div>
+
+<p>With codes 0–255 (<code>mu_law_encode</code>), inputs 0, 0.01, 0.1, 0.5 and 1.0 map to 128, 157, 203, 239 and
+255: the range 0 to 0.1 gets 75 codes, the range 0.5 to 1 only 16. WaveNet used exactly this 256-way μ-law code as
+its output vocabulary, which is one reason early neural vocoders carried a characteristic low-level hiss.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · quantization">
+  <div class="qitem" data-answer="0">
+    <div class="qq">A recording is stored at 16 bits but its peak is at −30 dBFS. What SQNR does it actually get from quantization, roughly?</div>
+    <div class="opts"><div class="opt">About 68 dB</div><div class="opt">About 98 dB</div><div class="opt">About 128 dB</div><div class="opt">About 30 dB</div></div>
+    <div class="expl"><b>Answer: about 68 dB.</b> The quantization noise power Δ²/12 is fixed by the format; the signal is 30 dB below the full-scale sine that earns 98 dB, so SQNR ≈ 98 − 30 = 68 dB. 128 dB has the sign backwards. 30 dB confuses the signal level with the ratio. This is why quiet recordings are effectively lower bit depth.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">Going from 16 to 24 bits changes the quantization noise power by what factor?</div>
+    <div class="opts"><div class="opt">1/8</div><div class="opt">1/256</div><div class="opt">1/65536</div><div class="opt">1/24</div></div>
+    <div class="expl"><b>Answer: 1/65536.</b> Each bit halves Δ and so quarters Δ²/12. Eight extra bits: (1/4)<sup>8</sup> = 1/65536, i.e. 8 × 6.02 = 48.2 dB. 1/256 is the factor on Δ (an amplitude), not on power.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">In μ-law with 8 bits, why is the effective SQNR roughly constant over a wide range of input levels?</div>
+    <div class="opts"><div class="opt">μ-law adds dither</div><div class="opt">The step size grows roughly in proportion to the amplitude, so error and signal scale together</div><div class="opt">It uses 16 bits internally</div><div class="opt">The logarithm removes all quantization error</div></div>
+    <div class="expl"><b>Answer.</b> The derivative of ln(1 + μ|x|) is about 1/|x| for large μ|x|, so a uniform step in F(x) corresponds to a step in x proportional to |x|. Error relative to the signal is then roughly constant: a log quantizer has constant <i>relative</i> precision, like a floating-point number. No dither or extra bits are involved, and error is redistributed, not removed.</div>
+  </div>
+</div>
+
+<h2>0.4 · The waveform as a tensor, and what the detector actually sees</h2>
+
+<p>Here is the path from a file on disk to the first tensor a detector touches, with the shape at each step.</p>
+
+<pre><code>import numpy as np, soundfile as sf
+from scipy.signal import resample_poly
+
+x, sr = sf.read("clip.flac", dtype="int16")      # (N0,) int16 at sr Hz (mono) or (N0, C) stereo
+x = x.astype(np.float32) / 32768.0               # (N0,) float32 in [-1, 1)
+if x.ndim == 2: x = x.mean(axis=1)               # (N0,)  stereo -> mono
+if sr != 16000:
+    g = np.gcd(sr, 16000)
+    x = resample_poly(x, 16000 // g, sr // g)    # (N1,)  anti-aliased resampling
+N = 64600                                        # 4.0375 s crop
+if len(x) &lt; N:
+    x = np.tile(x, N // len(x) + 1)              # repeat short clips (AASIST / SSL-AASIST data code)
+x = x[:N]                                        # (N,) = (64600,)
+batch = np.stack([x, x2, x3])                    # (B, N) = (3, 64600)</code></pre>
+
+<div class="box warn">
+<span class="t">Three choices here change what the model can learn</span>
+<p style="margin-bottom:0"><b>Padding by repetition</b> (tiling short clips) is what the AASIST and SSL-AASIST data
+loaders do; zero-padding instead inserts digital silence, and Chapter 9 shows that silence duration alone
+separates bona fide from spoofed audio in ASVspoof 2019 LA. <b>Peak normalisation</b> (dividing by max|x|)
+removes level as a cue; many pipelines do not normalise, and level then becomes a cue. <b>Crop position</b>
+(start versus random) decides whether leading silence is in the crop. Write these choices down; they are part of
+the model.</p>
+</div>
+
+<p>What 16 kHz sampling hides matters as much as what it shows. Everything above 8 kHz is gone: a generator that
+produces poor high-frequency content at 24 kHz is judged only on its 0–8 kHz band. Everything a detector learns
+about "fake" must be visible in <b>(a)</b> the 0–8 kHz content and <b>(b)</b> how it varies over time. Parts 0
+and III are about the two ways of exposing those: hand-made time-frequency features, and learned ones.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · the input tensor">
+  <div class="qitem" data-answer="3">
+    <div class="qq">A dataset mixes 16 kHz bona fide speech with spoofed speech generated at 22.05 kHz and resampled to 16 kHz. Which shortcut could a detector learn that has nothing to do with speech generation?</div>
+    <div class="opts"><div class="opt">The spoofs are longer</div><div class="opt">The spoofs have more energy below 100 Hz</div><div class="opt">The spoofs have a different number of channels</div><div class="opt">The shape of the band edge just below 8 kHz, set by the resampler's anti-aliasing filter</div></div>
+    <div class="expl"><b>Answer: the band edge.</b> Every spoof passed through the same resampler, so they share its filter roll-off near 8 kHz, while bona fide audio carries whatever the recording chain did. A model can separate the classes on that alone. Length and channel count are not implied by the setup, and nothing in it changes low-frequency energy.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A batch tensor has shape (8, 64600) in float32. How many bytes, and how many seconds of audio?</div>
+    <div class="opts"><div class="opt">2,067,200 bytes; 32.3 s</div><div class="opt">1,033,600 bytes; 32.3 s</div><div class="opt">2,067,200 bytes; 4.04 s</div><div class="opt">516,800 bytes; 8 s</div></div>
+    <div class="expl"><b>Answer.</b> 8 × 64,600 = 516,800 samples × 4 bytes = 2,067,200 bytes, and 516,800 / 16,000 = 32.3 s in total (8 clips of 4.04 s). 1,033,600 is the int16 size. 4.04 s is one clip, not the batch.</div>
+  </div>
+  <div class="qitem" data-answer="1">
+    <div class="qq">Why do SSL speech encoders insist on 16 kHz input?</div>
+    <div class="opts"><div class="opt">Because higher rates alias</div><div class="opt">Their convolution kernels and strides were trained on 16 kHz audio, so a frame means 20 ms and filters are tuned to that scale only at 16 kHz</div><div class="opt">Because PyTorch only supports 16 kHz</div><div class="opt">Because 16 kHz is the Nyquist rate of speech</div></div>
+    <div class="expl"><b>Answer.</b> A conv kernel measures patterns in samples. At 48 kHz the same 400-sample receptive field would cover 8.3 ms instead of 25 ms, and every learned filter would sit at three times the intended frequency. Higher rates do not alias (lower ones do). 16 kHz is a convention covering speech to 8 kHz, not a law.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>A waveform is a <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">N</b>)</span> array of floats; only f/f<sub>s</sub> survives sampling.</li>
+<li>Frequencies fold into [0, f<sub>s</sub>/2]: <i>f</i><sub>alias</sub> = min(<i>r</i>, <i>f</i><sub>s</sub> − <i>r</i>), <i>r</i> = <i>f</i> mod <i>f</i><sub>s</sub>. Filters must remove energy above Nyquist before sampling or decimating.</li>
+<li>Quantization noise power is Δ²/12; SQNR = 6.02<i>b</i> + 1.76 dB at full scale, less for quieter signals.</li>
+<li>The band edge, the noise floor, leading silence and the level are all properties of the pipeline, not of the voice. Detectors learn them unless you take them away.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">0.1</span><span class="ti">Hear aliasing in numbers</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Generate one second of a 6 kHz cosine at 48 kHz. Downsample to 16 kHz twice: by slicing
+<code>x[::3]</code>, and with <code>resample_poly(x, 1, 3)</code>. Then do the same for an 11 kHz cosine. For each
+of the four results, find the frequency of the largest FFT peak. Predict all four before running.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>6 kHz is below the new Nyquist (8 kHz): both methods give a peak at 6 kHz. 11 kHz is above it: slicing gives a
+peak at min(11, 16 − 11) = <b>5 kHz</b> with almost full amplitude; <code>resample_poly</code> removes it (the
+remaining "peak" is tens of dB down, filter leakage plus rounding).</p>
+<pre style="margin:.4rem 0"><code>fs = 48000; t = np.arange(fs) / fs
+for f in (6000, 11000):
+    x = np.cos(2*np.pi*f*t)
+    for y in (x[::3], resample_poly(x, 1, 3)):
+        S = np.abs(np.fft.rfft(y)); print(f, np.argmax(S) * 16000 / len(y), S.max() / (len(y)/2))</code></pre>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">0.2</span><span class="ti">Derive and measure the 6 dB rule</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Using <code>quantize</code> from <code>vdd/dsp.py</code>, measure SQNR for b = 4…16 bits on a full-scale
+997 Hz sine at 48 kHz and fit a line to SQNR against b. Report slope and intercept. Then repeat with the sine at
+−20 dBFS and explain the change.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>The slope is about 6.02 dB per bit. The intercept is near 1.76 dB for large b (small b sits below the line because
+the error is no longer uniform). At −20 dBFS every point drops by 20 dB: P<sub>e</sub> is unchanged, P<sub>s</sub> is
+100 times smaller. 997 Hz (a prime-ish frequency) is used so the samples do not repeat with a short period, which
+would make the error periodic rather than noise-like.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">0.3</span><span class="ti">The cost of a dataset</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>ASVspoof 2019 LA's training partition has 25,380 utterances. Assume an average of 3.2 s each.
+(a) How many bytes as 16 kHz int16? (b) As float32? (c) If every utterance is cropped or tiled to 64,600 samples,
+how many float32 bytes does one epoch read? (d) How many seconds of audio are added or removed by the crop overall?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>(a) 25,380 × 3.2 × 16,000 × 2 = 2.60 × 10<sup>9</sup> bytes (2.6 GB). (b) Twice that, 5.2 GB. (c) 25,380 × 64,600 × 4 =
+6.56 × 10<sup>9</sup> bytes. (d) Each crop is 4.0375 s, so 25,380 × (4.0375 − 3.2) = 21,256 s (about 5.9 hours)
+of repeated audio are added by tiling. That repetition is visible to the model, which is one reason some recipes
+crop randomly from longer audio instead.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">0.4</span><span class="ti">Implement μ-law and measure it</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement μ-law encode/decode, then compare SQNR against plain 8-bit uniform quantization for sines at 0, −20 and
+−40 dBFS. Predict which wins at each level.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Measured on a 997 Hz sine just under full scale (<code>test_ch00_mulaw</code>): uniform 8-bit gives 49.3, 29.7
+and 11.1 dB at 0, −20 and −40 dBFS, losing 20 dB for every 20 dB the signal drops. μ-law gives 38.4, 37.5 and
+33.7 dB, nearly flat. It loses to uniform at full scale and wins clearly for quiet signals. That trade is the reason telephony uses it: speech spends most of its time well below full scale.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">0.5</span><span class="ti">Predict, then measure: what silence looks like</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Take any speech recording. Compute the RMS level in dBFS of every 20 ms block. Predict what the quietest blocks
+look like in (a) a studio recording, (b) a clip whose leading silence was padded with exact zeros, (c) a TTS output.
+Then check on real files if you have them.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>(a) Real "silence" sits at a noise floor, typically −60 to −80 dBFS, never exactly zero, and its spectrum is shaped
+by the room and microphone. (b) Exact zeros give −∞ dBFS (log of 0); any feature with a log needs an epsilon, and the
+epsilon itself becomes a constant value that only padded audio produces. (c) Many vocoders output a low, very
+stationary floor or near-digital silence between words. All three are trivially separable, which is exactly the
+silence shortcut of Chapter 9.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>C. E. Shannon, "Communication in the presence of noise", <i>Proc. IRE</i> 37(1), 1949 (the sampling theorem).</li>
+<li>A. V. Oppenheim and R. W. Schafer, <i>Discrete-Time Signal Processing</i>, 3rd ed., chapters 4 (sampling) and 4.8 (quantization noise).</li>
+<li>ITU-T Recommendation G.711 (μ-law and A-law companding).</li>
+<li>A. van den Oord et al., "WaveNet: A Generative Model for Raw Audio", 2016, <a href="https://arxiv.org/abs/1609.03499">arXiv:1609.03499</a> (μ-law output codes).</li>
+<li>J. O. Smith, <a href="https://ccrma.stanford.edu/~jos/mdft/">Mathematics of the DFT</a>, the sampling and quantization appendices (free online).</li>
+<li>Reference code: <code>vdd/dsp.py</code> (alias_frequency, quantize, sqnr_db, mu_law_encode) · tests: <code>tests/test_vdd.py</code> (test_ch00_*).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("00");</script>
+</body>
+</html>

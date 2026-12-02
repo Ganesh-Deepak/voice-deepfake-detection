@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 4 — Windows, Frames and the STFT</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>4 · Windows, Frames and the STFT</h1>
+<p class="lead">Speech changes every few tens of milliseconds, so one DFT of a whole clip is useless: it says which
+frequencies occurred, not when. The short-time Fourier transform cuts the signal into overlapping frames,
+windows each one, and takes a DFT of each, turning a <span class="shp">(<b data-axis="time">N</b>,)</span>
+waveform into a <span class="shp">(<b data-axis="headdim">K</b>, <b data-axis="time">T</b>)</span> grid. The
+difficulty is that every parameter (window shape, window length, hop, n_fft, padding) changes what the grid can
+show, and libraries choose defaults silently. This chapter does the arithmetic for each one.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; the DFT, leakage and resolution<div class="sep"></div><span class="k">Leads to</span><a href="ch05-mel-mfcc.html">Ch&nbsp;05</a> &mdash; filterbanks act on the power STFT<br><a href="ch13-wav2vec2.html">Ch&nbsp;13</a> &mdash; a learned version with a 25 ms window and 20 ms hop<div class="sep"></div><span class="k">Why this chapter</span>The STFT is the input of every hand-crafted feature and of spectrogram-based detectors. Its shape is the first shape you must get right.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">Frame <i>t</i> takes <i>win_length</i> samples starting at <i>t</i>·<i>hop</i>, multiplies by
+a window <i>w</i>[<i>n</i>], zero-pads to <i>n_fft</i> and takes an rfft, giving
+<i>S</i>[<i>k</i>, <i>t</i>] of shape (<i>K</i>, <i>T</i>) with <i>K</i> = <i>n_fft</i>/2 + 1. With
+<code>center=True</code> (the librosa and torch default) <i>T</i> = 1 + ⌊<i>N</i>/<i>hop</i>⌋; at 16 kHz with
+a 25 ms window, 10 ms hop and n_fft 512, one second gives a (257, 101) complex grid. Window shape trades
+leakage for blur: rectangular has −13 dB side lobes, Hann −31 dB, Hamming −43 dB, and the tapered ones have a main
+lobe twice as wide. Window length trades time resolution for frequency resolution, and no choice gets both: their
+product is bounded below. With overlapping windows that satisfy an overlap-add condition the STFT is exactly
+invertible. Detectors take |S|², often its log, and almost never the phase.</p>
+</div>
+
+<h2>4.1 · Framing: from N samples to T frames</h2>
+
+<p>Pick a window length (how many samples per frame) and a hop (how far the next frame starts). The standard
+speech choice is 25 ms windows every 10 ms, so at 16 kHz <code>win_length = 400</code> and <code>hop = 160</code>,
+with frames overlapping by 240 samples (60%). Without any padding:</p>
+
+<div class="mathblock">
+T = 1 + ⌊ (N − win_length) / hop ⌋
+<span class="lbl">1 s at 16 kHz: 1 + ⌊(16000 − 400)/160⌋ = 1 + 97 = 98 frames (center=False)</span>
+</div>
+
+<p>Most libraries default to <code>center=True</code>: pad n_fft/2 samples on both ends (by reflection in librosa
+and torch) so that frame t is <b>centred</b> on sample t·hop. Then the frame count is</p>
+
+<div class="mathblock">
+T = 1 + ⌊ N / hop ⌋
+<span class="lbl">1 s: 1 + 100 = 101 frames · the 64,600-sample AASIST crop: 1 + 403 = 404 frames</span>
+</div>
+
+<p>The difference (98 versus 101 for one second) is exactly the kind of silent off-by-a-few that breaks code
+that concatenates features from two libraries. Write down <code>center</code> every time.</p>
+
+<pre><code>def frame(x, win_length, hop):                       # (N,) -> (T, win_length)
+    T = 1 + (len(x) - win_length) // hop
+    idx = np.arange(win_length)[None, :] + hop * np.arange(T)[:, None]   # (T, win_length) sample indices
+    return x[idx]                                     # fancy indexing builds every frame at once</code></pre>
+
+<div data-viz="stft"></div>
+
+<h2>4.2 · Windows: what a taper buys</h2>
+
+<p>Chapter 3 showed that cutting a frame out of a longer signal multiplies it by a rectangle, and the rectangle's
+spectrum (with −13 dB side lobes) is convolved with the true spectrum. A window that tapers smoothly to zero at both
+ends has a spectrum with much lower side lobes. The two standard tapers are raised cosines:</p>
+
+<div class="mathblock">
+Hann:&nbsp; w[n] = 0.5 − 0.5 cos(2πn / L)&nbsp;&nbsp;&nbsp;&nbsp; Hamming:&nbsp; w[n] = 0.54 − 0.46 cos(2πn / L)
+<span class="lbl">L = win_length for the PERIODIC form used in spectral analysis (scipy "hann", torch.hann_window); L = win_length − 1 for the symmetric form used in filter design</span>
+</div>
+
+<div class="tw">
+<table>
+<thead><tr><th>window (400 samples)</th><th class="num">highest side lobe</th><th class="num">first null (bins)</th><th class="num">side-lobe fall-off</th><th>ends at zero?</th></tr></thead>
+<tbody>
+<tr><td>rectangular</td><td class="num">−13.26 dB</td><td class="num">±1</td><td class="num">6 dB/octave</td><td>no (jump)</td></tr>
+<tr><td>Hann</td><td class="num">−31.47 dB</td><td class="num">±2</td><td class="num">18 dB/octave</td><td>yes, with zero slope</td></tr>
+<tr><td>Hamming</td><td class="num">−42.67 dB</td><td class="num">±2</td><td class="num">6 dB/octave</td><td>no (0.08)</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Side lobes and nulls measured from a 64× zero-padded FFT with <code>window_metrics</code>;
+asserted in <code>test_ch04_windows</code>. Fall-off rates are the standard results of Harris (1978).</p>
+
+<p>Hamming chooses its 0.54/0.46 so that the first side lobe is cancelled almost exactly, giving the lowest
+<i>nearest</i> side lobe. It does not quite reach zero at the edges, so its far side lobes fall slowly. Hann reaches
+zero with zero slope, so it has a higher first side lobe but far lower distant ones (Exercise 3.3 measured −117 dB
+versus −57 dB 67 bins away). Speech features traditionally use Hamming (HTK, Kaldi, the ASVspoof LFCC baseline);
+modern spectrogram code defaults to Hann (librosa, torchaudio). Both have twice the main-lobe width of the rectangle:
+a sinusoid's energy is spread over ±2 bins instead of ±1.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · frames and windows">
+  <div class="qitem" data-answer="1">
+    <div class="qq">torch.stft with n_fft = 512, hop = 160, win_length = 400, center = True on a 3 s, 16 kHz clip returns what shape (one channel, return_complex=True)?</div>
+    <div class="opts"><div class="opt">(400, 301)</div><div class="opt">(257, 301)</div><div class="opt">(257, 298)</div><div class="opt">(512, 301)</div></div>
+    <div class="expl"><b>Answer: (257, 301).</b> K = 512/2 + 1 = 257; T = 1 + ⌊48000/160⌋ = 301. 298 would be center=False (1 + ⌊(48000 − 400)/160⌋ = 298). The window length does not set K; n_fft does.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">A strong 150 Hz harmonic and a weak 4 kHz component 50 dB lower are in the same frame. Which window lets you see the weak one?</div>
+    <div class="opts"><div class="opt">Rectangular, because its main lobe is narrowest</div><div class="opt">Any: they are far apart in frequency</div><div class="opt">Hamming only</div><div class="opt">Hann (or Hamming), because the strong harmonic's leakage far away is below −50 dB</div></div>
+    <div class="expl"><b>Answer.</b> Measured for a 400-sample frame (n_fft 512) with the harmonic at 150–163 Hz, the leakage near 4 kHz is −43 to −48 dB with the rectangle (it masks a −50 dB component), −60 to −65 dB with Hamming and below −124 dB with Hann. A narrow main lobe matters for close components, not distant ones.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why is the periodic Hann window (L = win_length) preferred for STFT analysis over the symmetric one (L = win_length − 1)?</div>
+    <div class="opts"><div class="opt">Shifted copies of the periodic window at hop = win_length/2 (or /4) sum to an exact constant, which the symmetric one does not</div><div class="opt">It has lower side lobes</div><div class="opt">It is shorter</div><div class="opt">The symmetric form is not a real window</div></div>
+    <div class="expl"><b>Answer.</b> The periodic form is one period of a cosine sampled N times, so overlapped copies tile exactly (§4.4). Side lobes differ negligibly; both have the same length.</div>
+  </div>
+</div>
+
+<h2>4.3 · The STFT, and its shape at every step</h2>
+
+<div class="mathblock">
+S[k, t] = <span class="op">Σ</span><sub>n=0</sub><sup>n_fft−1</sup> w̃[n] · x̃[t·hop + n] · e<sup>−j2πkn/n_fft</sup>
+<span class="lbl">x̃ = x padded by n_fft/2 on both sides (center=True); w̃ = the window zero-padded symmetrically from win_length to n_fft</span>
+</div>
+
+<pre><code>def stft(x, n_fft=512, hop=160, win_length=400):            # vdd/dsp.py
+    w = hann(win_length)                                     # (400,)
+    w = np.pad(w, ((n_fft - win_length)//2,) * 2)            # (512,)   56 zeros each side
+    x = np.pad(x, (n_fft//2, n_fft//2), mode="reflect")      # (N + 512,)
+    frames = frame(x, n_fft, hop)                            # (T, 512)  T = 1 + N // hop
+    return np.fft.rfft(frames * w, axis=1).T                 # (T, 257) -> (K, T) = (257, T) complex</code></pre>
+
+<p>For one second the result is <span class="shp">(<b data-axis="headdim">K</b>, <b data-axis="time">T</b>)</span>
+= (257, 101), complex. With a batch: <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="headdim">K</b>, <b data-axis="time">T</b>)</span>.
+Libraries disagree on the axis order: librosa and torch return (K, T) per channel; many models want
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="headdim">K</b>)</span> (time-major, like
+a token sequence) or <span class="shp">(<b data-axis="batch">B</b>, 1, <b data-axis="headdim">K</b>, <b data-axis="time">T</b>)</span>
+(an image with one channel, for 2-D CNNs such as LCNN). Every transposition is a chance to swap frequency and time
+without an error.</p>
+
+<h3>From complex STFT to the arrays detectors use</h3>
+
+<div class="tw">
+<table>
+<thead><tr><th>name</th><th>formula</th><th>shape (1 s)</th><th>used by</th></tr></thead>
+<tbody>
+<tr><td>magnitude</td><td>|S|</td><td>(257, 101)</td><td>Griffin-Lim, some vocoder losses</td></tr>
+<tr><td>power spectrogram</td><td>|S|²</td><td>(257, 101)</td><td>input to every filterbank (Ch 5, 6)</td></tr>
+<tr><td>log power ("spectrogram" in papers)</td><td>log(|S|² + ε)</td><td>(257, 101)</td><td>LCNN and ResNet countermeasures</td></tr>
+<tr><td>phase</td><td>∠S</td><td>(257, 101)</td><td>group-delay features (Ch 6); usually discarded</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box gotcha">
+<span class="t">The epsilon is a feature</span>
+<p style="margin-bottom:0">log(|S|² + ε) maps digital silence to log ε exactly, a value real recordings never reach.
+With ε = 10<sup>−10</sup> that is −23.0 in natural log. A model sees a uniform plateau at −23 wherever the audio
+was zero-padded or the generator emitted exact zeros, and can learn "this clip is fake" from it. Use the same
+ε everywhere, pad by repetition, or add a tiny amount of noise (dither) before analysis.</p>
+</div>
+
+<h2>4.4 · The time-frequency trade-off</h2>
+
+<p>A short window localises events in time but has a wide main lobe (poor frequency resolution); a long window
+does the opposite. The trade is not a property of the FFT but of signals: a function cannot be narrow in both time
+and frequency. For a window with time spread σ<sub>t</sub> and frequency spread σ<sub>f</sub> (standard
+deviations of |w|² and |W|²),</p>
+
+<div class="mathblock">
+σ<sub>t</sub> · σ<sub>f</sub> ≥ <span class="frac"><span class="n">1</span><span class="d">4π</span></span>
+<span class="lbl">the Gabor limit; equality only for a Gaussian window. Time in seconds, frequency in Hz</span>
+</div>
+
+<div class="tw">
+<table>
+<thead><tr><th>window at 16 kHz</th><th class="num">length</th><th class="num">Hann main-lobe half-width</th><th>sees pitch harmonics?</th><th>sees a 5 ms burst?</th></tr></thead>
+<tbody>
+<tr><td>narrowband</td><td class="num">64 ms (1024)</td><td class="num">31 Hz</td><td>yes, individually</td><td>no, smeared over 64 ms</td></tr>
+<tr><td><b>speech standard</b></td><td class="num">25 ms (400)</td><td class="num">80 Hz</td><td>partly (F0 &gt; ~100 Hz)</td><td>roughly</td></tr>
+<tr><td>wideband</td><td class="num">5 ms (80)</td><td class="num">400 Hz</td><td>no, only the envelope; individual glottal pulses appear as vertical striations</td><td>yes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Deepfake artifacts live at both ends. Vocoder phase and periodicity errors are clearest at narrowband
+resolution; glitches at concatenation points and frame boundaries of the generator are clearest at wideband.
+This is one argument for multi-resolution features, and for constant-Q transforms (Chapter 6), which use long
+windows for low frequencies and short ones for high frequencies.</p>
+
+<h2>4.5 · Inverting the STFT: overlap-add</h2>
+
+<p>Each frame's inverse DFT gives back the windowed segment (zero-padding and all). Add the segments back at their
+hops, weighting each by the window again, and divide by the total window weight at each sample:</p>
+
+<div class="mathblock">
+x̂[n] = <span class="frac"><span class="n"><span class="op">Σ</span><sub>t</sub> w[n − t·hop] · IDFT(S[:, t])[n − t·hop]</span><span class="d"><span class="op">Σ</span><sub>t</sub> w<sup>2</sup>[n − t·hop]</span></span>
+<span class="lbl">weighted overlap-add (WOLA). Exact for an unmodified S whenever the denominator is non-zero everywhere</span>
+</div>
+
+<p>When the window satisfies the <b>COLA</b> (constant overlap-add) condition the denominator is a constant and the
+inverse is especially simple. Measured for a 400-sample periodic Hann window:</p>
+
+<div class="tw">
+<table>
+<thead><tr><th class="num">hop</th><th class="num">Σ w (min … max)</th><th class="num">Σ w² (min … max)</th><th>COLA?</th></tr></thead>
+<tbody>
+<tr><td class="num">200 (50%)</td><td class="num">1.000 … 1.000</td><td class="num">0.500 … 1.000</td><td>yes for Σw</td></tr>
+<tr><td class="num">100 (75%)</td><td class="num">2.000 … 2.000</td><td class="num">1.500 … 1.500</td><td>yes for both</td></tr>
+<tr><td class="num">160 (60%, the speech default)</td><td class="num">1.191 … 1.309</td><td class="num">0.857 … 1.018</td><td>no</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>So the standard 400/160 configuration is not COLA, but WOLA still inverts it exactly because Σw² never reaches
+zero: <code>istft(stft(x))</code> reproduces x to 1.3 × 10<sup>−15</sup> in <code>test_ch04_frames_and_stft</code>. The
+non-constant weight matters only when S is <i>modified</i> (as by a vocoder or an enhancement model), because then
+the frames no longer agree and the weighting decides how their disagreements are blended.</p>
+
+<div class="box intuition">
+<span class="t">Consistency: a fingerprint of generated spectrograms</span>
+<p style="margin-bottom:0">Overlapping frames share samples, so not every (K, T) complex array is the STFT of some
+signal. A generator that predicts a spectrogram (magnitude and phase, or magnitude with estimated phase) usually
+produces an <b>inconsistent</b> one; inverting and re-analysing it gives a different array. The difference,
+||S − STFT(ISTFT(S))||, is near zero for real audio analysed once and larger for audio synthesised in the
+STFT domain. Phase-based and raw-waveform detectors are sensitive to the traces this leaves.</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · trade-offs and inversion">
+  <div class="qitem" data-answer="2">
+    <div class="qq">You switch from 25 ms to 64 ms windows keeping hop = 10 ms. What happens to the STFT shape for 1 s, with n_fft the next power of two ≥ window?</div>
+    <div class="opts"><div class="opt">(257, 101) → (257, 101)</div><div class="opt">(257, 101) → (513, 41)</div><div class="opt">(257, 101) → (513, 101)</div><div class="opt">(257, 101) → (1025, 101)</div></div>
+    <div class="expl"><b>Answer: (513, 101).</b> 64 ms = 1024 samples, n_fft 1024, K = 513. T depends only on N and hop under center=True: still 101. Longer windows overlap more, they do not reduce the frame count.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why can istft invert a 400/160 Hann STFT exactly even though the windows are not COLA at that hop?</div>
+    <div class="opts"><div class="opt">WOLA divides by Σw², which varies but is never zero, so every sample is recovered</div><div class="opt">Because n_fft = 512 adds redundancy</div><div class="opt">It cannot; there is a small error</div><div class="opt">Because Hann windows are always COLA</div></div>
+    <div class="expl"><b>Answer.</b> Exactness needs only a non-zero normaliser. Zero padding to 512 adds no information. The measured error is 10<sup>−15</sup>, machine precision. Hann is COLA only at specific hops (win/2, win/4, …).</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">A detector should catch a 3 ms click at a concatenation joint and a 2 Hz wobble in harmonic spacing. Which single STFT setting serves both?</div>
+    <div class="opts"><div class="opt">5 ms windows</div><div class="opt">64 ms windows</div><div class="opt">25 ms windows with n_fft 4096</div><div class="opt">None reliably: one wants short windows, the other long ones; use two resolutions or a learned front end</div></div>
+    <div class="expl"><b>Answer.</b> The Gabor limit prevents one window from being short and narrowband at once, and n_fft does not change the window. Multi-resolution analysis, constant-Q, or a learned encoder with many filters (Ch 11, 13) handle both.</div>
+  </div>
+</div>
+
+<h2>4.6 · What an STFT costs</h2>
+
+<p>Per frame: one windowing (n_fft multiplies) and one real FFT (about (n_fft/2)·log<sub>2</sub>(n_fft) complex
+multiplies). For 1 s at hop 160, that is 101 × (512 + 2,304) ≈ 284,000 multiplies, nothing next to a neural
+network. Storage is the bigger cost: (257, 101) complex64 is 207,656 bytes per second of audio, 6.5× the int16
+waveform. This is why datasets store waveforms and compute features on the fly.</p>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Waveform <span class="shp">(<b data-axis="time">N</b>,)</span> → frames (T, win) → windowed, padded to n_fft → rfft → <span class="shp">(<b data-axis="headdim">K</b>, <b data-axis="time">T</b>)</span>, K = n_fft/2 + 1.</li>
+<li>center=True: T = 1 + ⌊N/hop⌋; center=False: T = 1 + ⌊(N − win)/hop⌋. 1 s at 16 kHz, 400/160/512: (257, 101).</li>
+<li>Tapers cut side lobes (−13 → −31/−43 dB) and double the main lobe. Window length sets the time-frequency trade; n_fft only sets bin spacing.</li>
+<li>WOLA inverts any STFT whose Σw² is non-zero. Generated spectrograms are usually inconsistent, and that is detectable.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">4.1</span><span class="ti">Match librosa exactly</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement <code>stft</code> with center, reflect padding, a periodic Hann window zero-padded to n_fft, and compare to
+<code>librosa.stft(x, n_fft=512, hop_length=160, win_length=400)</code> or <code>torch.stft(..., window=torch.hann_window(400), return_complex=True)</code>
+to 10<sup>−5</sup>. List every convention you had to match.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Conventions: periodic (not symmetric) window; window centred inside n_fft (pad (n_fft − win)/2 each side); padding mode reflect;
+center padding n_fft/2; output layout (K, T); no normalisation (torch's <code>normalized=False</code>). Get any of them wrong and the
+error is visible, often only at the first and last frames (padding) or as a small phase ramp (window offset).</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">4.2</span><span class="ti">Narrowband vs wideband on real speech</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Compute log-power spectrograms of one utterance with 5, 25 and 64 ms Hann windows (hop 2.5 ms so the frame rate is the
+same). Predict what each shows on a voiced segment before plotting.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>64 ms: horizontal harmonic lines, spaced F0 apart, blurred where pitch changes fast. 5 ms: vertical striations, one per
+glottal pulse (period 1/F0), and a smooth formant envelope. 25 ms: a compromise that shows formants clearly and harmonics
+partially. The same physical signal, three different pictures.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">4.3</span><span class="ti">Measure inconsistency</span><span class="lvl">exploration</span></div>
+<div class="eb"><p>For a real clip, compute S = stft(x), then S′ = |S| · e<sup>jφ<sub>random</sub></sup>. Measure
+||S′ − stft(istft(S′))|| / ||S′|| and the same for S. Then run 32 Griffin-Lim iterations on |S| and measure again.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Real: ~10<sup>−15</sup>. Random phase: large, of order 0.5–1 (most of the energy is inconsistent). After Griffin-Lim it falls
+substantially but stays well above zero. Consistency is a cheap, physically meaningful feature, and part of why phase-aware and
+raw-waveform detectors work.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">4.4</span><span class="ti">Frames for a whole dataset</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>ASVspoof 2021 DF evaluation has 611,829 trials (Chapter 9). Assume 3 s average. How many STFT frames at hop 160,
+how many bytes as float16 log-power (257 bins), and how long does it take to compute at 10<sup>9</sup> multiplies per second on one core
+using the cost from §4.6?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Frames per trial 1 + 48000/160 = 301 → 1.84 × 10<sup>8</sup> frames. Bytes: × 257 × 2 = 9.46 × 10<sup>10</sup> (≈ 95 GB). Time: 1.84 × 10<sup>8</sup> × 2,816 ≈ 5.2 × 10<sup>11</sup>
+multiplies → about 520 s on one core: cheap to compute, expensive to store. Compute on the fly.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">4.5</span><span class="ti">The epsilon plateau</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Pad a speech clip with 0.5 s of exact zeros, compute log(|S|² + 10<sup>−10</sup>), and histogram the values of the padded frames and of
+the quietest real frames. Then add Gaussian dither at −90 dBFS and repeat.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Without dither: padded frames are exactly −23.03 in every bin (the edges of the padding mix in a little reflected signal), a spike far
+below any real frame. With dither the spike disappears into a low, noise-like floor. The model can no longer read "padding" off the feature.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", <i>Proc. IEEE</i> 66(1), 1978.</li>
+<li>D. Griffin and J. Lim, "Signal estimation from modified short-time Fourier transform", <i>IEEE Trans. ASSP</i> 32(2), 1984 (WOLA, consistency, Griffin-Lim).</li>
+<li>J. B. Allen, "Short term spectral analysis, synthesis, and modification by discrete Fourier transform", <i>IEEE Trans. ASSP</i> 25(3), 1977.</li>
+<li>D. Gabor, "Theory of communication", <i>J. IEE</i> 93, 1946 (the uncertainty bound).</li>
+<li><a href="https://librosa.org/doc/latest/generated/librosa.stft.html">librosa.stft</a> and <a href="https://pytorch.org/docs/stable/generated/torch.stft.html">torch.stft</a> documentation: the exact padding and window conventions.</li>
+<li>Reference code: <code>vdd/dsp.py</code> (hann, hamming, frame, stft, istft, n_frames, window_metrics) · tests: <code>tests/test_vdd.py</code> (test_ch04_*).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("04");</script>
+</body>
+</html>
