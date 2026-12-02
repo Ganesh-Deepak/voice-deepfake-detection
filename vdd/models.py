@@ -250,3 +250,21 @@ def weighted_ce(logits: np.ndarray, y: np.ndarray, w: np.ndarray) -> float:
     logp = logits - np.log(np.exp(logits).sum(1, keepdims=True))
     nll = -logp[np.arange(len(y)), y]
     return float((w[y] * nll).sum() / w[y].sum())
+
+
+def mamba_block_params(d: int, expand: int = 2, d_state: int = 16, d_conv: int = 4) -> dict:
+    """Mamba (S6) block as in the reference implementation (in/out projections without bias,
+    causal depthwise conv with bias, dt_rank = ceil(d/16)):
+      in_proj  d -> 2·E·d        (x branch and gate z)
+      conv1d   depthwise, kernel d_conv, on E·d channels
+      x_proj   E·d -> dt_rank + 2·d_state   (Δ low-rank, B_t, C_t)
+      dt_proj  dt_rank -> E·d (+ bias)
+      A_log    (E·d, d_state), D (E·d,)
+      out_proj E·d -> d"""
+    ed = expand * d
+    r = math.ceil(d / 16)
+    parts = {"in_proj": d * 2 * ed, "conv": ed * d_conv + ed, "x_proj": ed * (r + 2 * d_state),
+             "dt_proj": r * ed + ed, "A_log": ed * d_state, "D": ed, "out_proj": ed * d}
+    parts["total"] = sum(parts.values())
+    parts["dt_rank"] = r
+    return parts

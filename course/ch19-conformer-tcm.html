@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 19 — Conformer and Temporal-Channel Modeling</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>19 · Conformer and Temporal-Channel Modeling</h1>
+<p class="lead">The Conformer adds a convolution module to each transformer block and wraps the block in two half-weight feed-forward
+layers. Behind XLS-R, a four-block Conformer of width 144 with a class token (XLSR-Conformer, Rosello et al. 2023) set the state of the art
+on ASVspoof 2021 DF. TCM (Truong et al. 2024) then changed only the attention: it builds one extra token per head that summarises that head's
+slice of the channels, lets the frames attend to those tokens, and feeds their mean into the class token. It adds about 24,000 parameters and
+cut 2021 LA EER from 1.40% to 1.03%. This chapter traces both through the released code, tensor by tensor.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch12-transformer.html">Ch&nbsp;12</a> &mdash; multi-head attention, class tokens<br><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; depthwise convolutions<br><a href="ch16-ssl-frontend.html">Ch&nbsp;16</a> &mdash; the XLS-R interface<div class="sep"></div><span class="k">Leads to</span><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; XLSR-Mamba replaces this backend; MamBo compares against it<div class="sep"></div><span class="k">Why this chapter</span>XLSR-Conformer and XLSR-Conformer+TCM are the baselines every Mamba detector reports against. Their exact shapes make those comparisons readable.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">A Conformer block is x ← x + ½FFN(x); x ← x + MHSA(x); x ← x + Conv(x); x ← x + ½FFN(x); x ← LN(x), where the convolution
+module is LayerNorm, a pointwise conv to 2·e·D channels, GLU, a depthwise conv (kernel 31 here), BatchNorm, Swish and a pointwise conv back to D:
+attention for global context, depthwise convolution for local patterns. XLSR-Conformer projects XLS-R's (B, 201, 1024) to 144 dimensions, adds
+sinusoidal positions, prepends a class token to get (B, 202, 144), runs 4 blocks with 4 heads, and classifies the class token; the four blocks hold
+2.21M parameters. Standard multi-head attention mixes information across time within each head's 36 channels; TCM argues spoofing artifacts live
+in specific time-channel regions and adds <b>head tokens</b>: for each head, average that head's channel slice over all tokens, project it to a full
+144-d token, normalise, activate, add a learned head embedding, and append the H = 4 tokens to the sequence, (B, 206, 144). After attention, the head
+tokens are dropped, but the class token is enriched with the mean of the head tokens and the mean of the frame tokens. Trained on 2019 LA, TCM gives
+1.03% EER on 2021 LA and 2.06% on 2021 DF (fixed-length), against 1.40% and 2.79% for the reproduced baseline; removing both enrichment terms makes
+it worse than the baseline (3.25% DF).</p>
+</div>
+
+<h2>19.1 · The Conformer block</h2>
+
+<p>Gulati et al. (2020) found that self-attention captures global content well and local patterns poorly, and convolutions the reverse, and
+combined them in one block, with the feed-forward layer split into two "macaron" halves around the attention and convolution:</p>
+
+<div class="mathblock">
+x̃ = x + ½ FFN(x),&nbsp;&nbsp; x′ = x̃ + MHSA(x̃),&nbsp;&nbsp; x″ = x′ + Conv(x′),&nbsp;&nbsp; y = LN( x″ + ½ FFN(x″) )
+<span class="lbl">every sub-module is pre-normalised (LayerNorm on its input); the halves make the two FFNs together act like one full-weight FFN</span>
+</div>
+
+<p>The convolution module, with expansion factor e = 2 and model width D, on a <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="time">T</b>, <b data-axis="feat">D</b>)</span> input:</p>
+
+<pre><code class="nohl">LayerNorm(D)                                  (B, T, D)
+transpose                                     (B, D, T)        channels first for Conv1d
+pointwise Conv1d(D -> 2·e·D, k=1)             (B, 2eD, T)
+GLU over channels: a ⊙ σ(g)                   (B, eD, T)       halves the channels
+depthwise Conv1d(eD, k=K, groups=eD), "same"  (B, eD, T)       K = 31 here: ±15 frames = ±300 ms
+BatchNorm1d(eD), Swish                        (B, eD, T)
+pointwise Conv1d(eD -> D, k=1)                (B, D, T)
+transpose, dropout                            (B, T, D)</code></pre>
+
+<p>The original Conformer paper used relative sinusoidal positional encoding inside its attention and found kernel size 32 best for its speech
+recognition models; the XLSR-Conformer/TCM code uses a kernel of 31 (odd, so "same" padding is symmetric: 15 frames each side), absolute sinusoidal
+embeddings added before the first block, and a lucidrains-style implementation. Its FFN is Linear(D, 4D), Swish, Linear(4D, D).</p>
+
+<div class="example">
+<span class="t">Worked example: parameters of one block at D = 144, 4 heads</span>
+<div class="step"><div class="i">1</div><div>Each FFN: LN (288) + 144 × 576 + 576 + 576 × 144 + 144 = <b>166,896</b>; two of them: 333,792.</div></div>
+<div class="step"><div class="i">2</div><div>MHSA: LN (288) + qkv 144 × 432 (no bias) + out 144 × 144 + 144 = <b>83,376</b>.</div></div>
+<div class="step"><div class="i">3</div><div>Conv module: LN (288) + pointwise 144 → 576 (82,944 + 576) + depthwise 288 × 31 + 288 + BN (576) + pointwise 288 → 144 (41,472 + 144) = <b>135,216</b>.</div></div>
+<div class="step"><div class="i">4</div><div>Final LN 288. Block total <b>552,672</b>; four blocks 2,210,688. With the projection Linear(1024, 144), the BatchNorm, the class token and Linear(144, 2), the back end is <b>2,358,724</b> parameters (<code>test_ch19_conformer_tcm</code>), against 315M in XLS-R.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · Conformer">
+  <div class="qitem" data-answer="1">
+    <div class="qq">In the convolution module with D = 144 and e = 2, what are the channel counts after the first pointwise conv and after the GLU?</div>
+    <div class="opts"><div class="opt">288 and 288</div><div class="opt">576 and 288</div><div class="opt">288 and 144</div><div class="opt">576 and 576</div></div>
+    <div class="expl"><b>Answer.</b> Pointwise to 2·e·D = 576; GLU splits into value and gate halves and multiplies, leaving 288 = e·D for the depthwise conv.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">What is the receptive field in frames of the depthwise convolutions alone across the 4 blocks (kernel 31, stride 1)?</div>
+    <div class="opts"><div class="opt">31</div><div class="opt">124</div><div class="opt">202</div><div class="opt">121 frames (1 + 4 × 30), about 2.4 s</div></div>
+    <div class="expl"><b>Answer.</b> Each layer adds k − 1 = 30 frames. Attention already makes the receptive field global; the convolutions add local, shift-equivariant pattern detectors.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why are the FFNs weighted by ½?</div>
+    <div class="opts"><div class="opt">Two half-step FFNs (macaron) sandwich attention and convolution; together they contribute like one full FFN, which the Conformer ablations found better than a single FFN</div><div class="opt">To halve the parameters</div><div class="opt">Because of the GLU</div><div class="opt">For numerical stability of BatchNorm</div></div>
+    <div class="expl"><b>Answer.</b> The ½ scales the residual update, not the parameter count (each FFN is full size). The design comes from Macaron-Net.</div>
+  </div>
+</div>
+
+<h2>19.2 · XLSR-Conformer, end to end</h2>
+
+<pre><code class="nohl">waveform                                        (B, 64600)
+XLS-R 300M, fine-tuned, final output             (B, 201, 1024)
+Linear(1024 -> 144)                              (B, 201, 144)
+unsqueeze, BatchNorm2d(1), SELU, squeeze         (B, 201, 144)
++ sinusoidal positional embedding                (B, 201, 144)
+prepend learnable class token (1, 144)           (B, 202, 144)
+4 Conformer blocks (D 144, 4 heads of 36, FFN 576, conv kernel 31)   (B, 202, 144)
+take x[:, 0]                                     (B, 144)
+Linear(144 -> 2)                                 (B, 2)</code></pre>
+
+<p>Training (TCM code defaults, following the baseline): crops of 64,600 samples, Adam, learning rate 10<sup>−6</sup>, weight decay 10<sup>−4</sup>, weighted
+cross-entropy, batch 20, RawBoost (LnL + ISD for the LA model, stationary noise for the DF model), early stopping after 7 epochs without improvement,
+and the final model is the <b>average of the top-5 checkpoints</b> by validation loss. Because of the class token, the same model can score full-length
+utterances (Chapter 16's "variable-length" evaluation).</p>
+
+<h2>19.3 · TCM: tokens for channels</h2>
+
+<p>In multi-head self-attention, head h sees only its slice of 36 channels and mixes information across <b>time</b>. TCM's authors argue that
+synthetic-speech artifacts are localised in both time and channel (frequency-like) regions, and that nothing in standard attention lets a frame
+attend to "a channel group as a whole". The fix borrows the head-token idea from vision transformers (Lu et al. 2022): make one token per head that
+describes that head's channel slice, and put those tokens in the sequence.</p>
+
+<p>From the released <code>conformer.py</code> (<code>Attention.forward</code>), with B the batch, N = 202 tokens (CLS + 201 frames), C = 144, H = 4, d<sub>h</sub> = 36:</p>
+
+<pre><code>x_ = x.reshape(B, N, H, dh).permute(0, 2, 1, 3)   # (B, 4, 202, 36)  each head's channel slice
+x_ = x_.mean(dim=2)                                # (B, 4, 36)       average over ALL tokens (incl. CLS)
+x_ = ht_proj(x_)                                   # (B, 4, 144)      Linear(36 -> 144), one full token per head
+x_ = x_.reshape(B, H, H, dh)                       # (B, 4, 4, 36)
+x_ = gelu(ht_norm(x_)).flatten(2)                  # LayerNorm(36) on each 36-chunk, GELU -> (B, 4, 144)
+x_ = x_ + pos_embed                                # + learned head-token embedding (1, 4, 144)
+z  = torch.cat([x, x_], dim=1)                     # (B, 206, 144)    202 + 4 head tokens
+qkv = qkv_proj(z).reshape(B, 206, 3, H, dh).permute(2, 0, 3, 1, 4)   # (3, B, 4, 206, 36)
+attn = softmax(q @ k.transpose(-2, -1) * dh**-0.5)  # (B, 4, 206, 206)
+z = (attn @ v).transpose(1, 2).reshape(B, 206, 144) # (B, 206, 144)
+z = out_proj(z)
+cls, frames, ht = z.split([1, 201, 4], dim=1)      # (B,1,144), (B,201,144), (B,4,144)
+cls = cls + ht.mean(1, keepdim=True) + frames.mean(1, keepdim=True)   # classification-token enrichment
+return torch.cat([cls, frames], dim=1)             # (B, 202, 144): same shape as a normal MHSA</code></pre>
+
+<p>Three components, matching the paper's Figure 1:</p>
+<ol>
+<li><b>Head-token generation</b>: per-head temporal averages of the channel slices, lifted to full tokens, made distinguishable by a learned
+embedding. Each head token is a summary of "what this group of 36 channels did over the whole clip".</li>
+<li><b>Attention over temporal-channel tokens</b>: every frame can now attend to the four channel-group summaries, and they to the frames; the
+attention matrix is (206, 206) per head instead of (202, 202).</li>
+<li><b>Classification-token enrichment</b>: after attention, the head tokens are discarded from the sequence (so the block's output shape is
+unchanged), but their mean and the mean of all frame tokens are added to the class token.</li>
+</ol>
+
+<div class="example">
+<span class="t">Worked example: what TCM costs</span>
+<div class="step"><div class="i">1</div><div>Per block: ht_proj Linear(36, 144) = 36 × 144 + 144 = 5,328; ht_norm LayerNorm(36) = 72; head embedding 4 × 144 = 576. Total <b>5,976</b>.</div></div>
+<div class="step"><div class="i">2</div><div>Four blocks: <b>23,904</b> parameters, 1% of the back end and 0.008% of the whole system. The paper reports "+0.03M" (319.74M → 319.77M).</div></div>
+<div class="step"><div class="i">3</div><div>Compute: attention grows from 202² to 206² entries per head, +4%; the head-token path is a mean and a small linear map. TCM is essentially free.</div></div>
+</div>
+
+<h2>19.4 · What the results say</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>trained on 2019 LA</th><th class="num">params</th><th class="num">2021 LA EER (fixed)</th><th class="num">min t-DCF</th><th class="num">2021 LA (variable)</th><th class="num">2021 DF (fixed)</th><th class="num">2021 DF (variable)</th></tr></thead>
+<tbody>
+<tr><td>XLSR-AASIST</td><td class="num">317.84M</td><td class="num">1.00</td><td class="num">0.2120</td><td class="num">—</td><td class="num">3.69</td><td class="num">—</td></tr>
+<tr><td>XLSR-Conformer (paper)</td><td class="num">319.74M</td><td class="num">1.38</td><td class="num">0.2216</td><td class="num">0.97</td><td class="num">2.27</td><td class="num">2.58</td></tr>
+<tr><td>XLSR-Conformer (TCM authors' reproduction)</td><td class="num">319.74M</td><td class="num">1.40</td><td class="num">0.2226</td><td class="num">1.26</td><td class="num">2.79</td><td class="num">2.98</td></tr>
+<tr><td><b>XLSR-Conformer + TCM</b></td><td class="num">319.77M</td><td class="num"><b>1.03</b></td><td class="num">0.2130</td><td class="num">1.18</td><td class="num"><b>2.06</b></td><td class="num">2.25</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Truong et al. 2024, Table 1 (XLSR-AASIST row as listed there). In-the-Wild: 7.79% EER for the released TCM checkpoint, as evaluated in the XLSR-Mamba paper.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>TCM ablation, 2021 DF EER (%)</th><th class="num">EER</th></tr></thead>
+<tbody>
+<tr><td>baseline XLSR-Conformer (reproduced)</td><td class="num">2.79</td></tr>
+<tr><td>full TCM</td><td class="num">2.06</td></tr>
+<tr><td>without head-token embedding</td><td class="num">2.08</td></tr>
+<tr><td>without head tokens in MHSA</td><td class="num">2.40</td></tr>
+<tr><td>without adding mean head token to CLS</td><td class="num">2.41</td></tr>
+<tr><td>without adding mean temporal token to CLS</td><td class="num">2.33</td></tr>
+<tr><td>without adding either mean to CLS</td><td class="num">3.25</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Three readings. Both kinds of enrichment matter: dropping both is worse than having no TCM at all, which suggests the head tokens change the
+attention statistics in a way the class token must be compensated for. The effect holds for a plain Transformer back end too (TCM's Table 2: 1.60 →
+1.51 on LA, 2.24 → 2.02 on DF, fixed length), but the Conformer stays better than the Transformer with or without TCM, so the convolution module
+matters. And 4 heads was best among 4, 6 and 8 (Table 3), with TCM not helping at 8 heads on DF: more heads is not automatically better.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · TCM">
+  <div class="qitem" data-answer="2">
+    <div class="qq">Inside TCM attention, what shape are the attention weights for a 64,600-sample crop with 4 heads?</div>
+    <div class="opts"><div class="opt">(B, 4, 202, 202)</div><div class="opt">(B, 4, 201, 201)</div><div class="opt">(B, 4, 206, 206)</div><div class="opt">(B, 4, 4, 4)</div></div>
+    <div class="expl"><b>Answer.</b> 201 frames + 1 class token + 4 head tokens = 206 tokens per head.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">What does a head token summarise?</div>
+    <div class="opts"><div class="opt">The temporal average of one head's 36-channel slice over all tokens, lifted to a full 144-d token</div><div class="opt">One frame</div><div class="opt">The attention weights of that head</div><div class="opt">The class token</div></div>
+    <div class="expl"><b>Answer.</b> Channel slice per head → mean over time → Linear(36, 144) → LayerNorm per chunk → GELU → + embedding. It is a channel-group descriptor, not a frame.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why does TCM's output have the same shape as normal MHSA, (B, 202, 144)?</div>
+    <div class="opts"><div class="opt">Head tokens are never added</div><div class="opt">Because of the out projection</div><div class="opt">Because N is fixed</div><div class="opt">The head tokens are split off after attention and only their mean is folded into the class token, so the module is a drop-in replacement for MHSA</div></div>
+    <div class="expl"><b>Answer.</b> They are regenerated from scratch in every block. That is what keeps TCM local to the attention module.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Conformer block: ½FFN, MHSA, Conv (pw → GLU → depthwise K → BN → Swish → pw), ½FFN, LN. D = 144: 552,672 parameters.</li>
+<li>XLSR-Conformer: (B, 201, 1024) → Linear → (B, 201, 144) + PE → CLS → (B, 202, 144) → 4 blocks → x[:, 0] → (B, 2). Back end 2.36M.</li>
+<li>TCM: per-head channel summaries become 4 extra tokens, (B, 206, 144) inside attention; class token += mean(head tokens) + mean(frames). +23,904 parameters.</li>
+<li>2021 LA 1.40 → 1.03, 2021 DF 2.79 → 2.06 (fixed length). Removing both enrichments: 3.25.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">19.1</span><span class="ti">Verify TCM in numpy</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Use <code>vdd.models.tcm_attention</code> with random weights on (2, 202, 144). Check the output shape, then verify that permuting the 201 frame
+tokens permutes the output frames identically (with positions absent) while the class token output is unchanged. Why does the class token not
+change?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>The head tokens are means over tokens (permutation-invariant), attention is permutation-equivariant over frames, and the class token's update uses
+attention over all tokens plus means, all invariant to the frame order. The equivariance breaks only through the positional embedding added before the blocks.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">19.2</span><span class="ti">Recount the parameters</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Recompute the back-end count 2,358,724 from its parts (four blocks, projection, BN2d(1), class token, classifier) and the TCM increment 23,904. What would
+the back end be at D = 256, 8 heads, same structure?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Projection 1024 × 144 + 144 = 147,600; BN 2; CLS 144; classifier 290; blocks 4 × 552,672 = 2,210,688; sum 2,358,724. At D = 256: <code>xlsr_conformer_backend_params(256, 4, 8)</code> (each block
+scales roughly with D², about 3.1× larger).</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">19.3</span><span class="ti">Predict, then measure: CLS attention</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>For a trained XLSR-Conformer+TCM model, extract the class token's attention row in the last block, (4, 206), and report the share of attention mass on the four head
+tokens versus the 201 frames, for bona fide and spoofed clips separately.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Four tokens out of 206 would get 1.9% under uniform attention; a trained model usually puts more mass there if they are useful. Differences between bona fide and spoofed
+distributions indicate whether channel-group summaries carry class information. Report means and spreads over many clips.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">19.4</span><span class="ti">Head count and channel slices</span><span class="lvl">essential</span></div>
+<div class="eb"><p>At D = 144, compare H = 4, 6, 8: d<sub>h</sub>, the number of head tokens, the attention matrix size, and the TCM parameter increment per block. Why might more heads
+make TCM's channel summaries less useful?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>d<sub>h</sub> = 36, 24, 18; tokens 4, 6, 8; attention (206, 206), (208, 208), (210, 210); increment d<sub>h</sub>·D + D + 2d<sub>h</sub> + H·D = 5,976, 4,512, 3,924. More heads means each summary covers
+fewer channels and is noisier; the paper found 4 best and saw TCM hurt at 8 heads on DF.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>A. Gulati et al., "Conformer: convolution-augmented transformer for speech recognition", Interspeech 2020, <a href="https://arxiv.org/abs/2005.08100">arXiv:2005.08100</a>.</li>
+<li>E. Rosello, A. Gomez-Alanis, A. M. Gomez and A. Peinado, "A conformer-based classifier for variable-length utterance processing in anti-spoofing", Interspeech 2023.</li>
+<li>D.-T. Truong, R. Tao, T. Nguyen, H.-T. Luong, K. A. Lee and E. S. Chng, "Temporal-channel modeling in multi-head self-attention for synthetic speech detection", Interspeech 2024, <a href="https://arxiv.org/abs/2406.17376">arXiv:2406.17376</a>; code: <a href="https://github.com/ductuantruong/tcm_add">github.com/ductuantruong/tcm_add</a> (model.py, conformer.py, main.py).</li>
+<li>Z. Lu, H. Xie, C. Liu and Y. Zhang, "Bridging the gap between vision transformers and convolutional neural networks on small datasets" (head tokens), NeurIPS 2022.</li>
+<li>Y. Lu et al., "Understanding and improving transformer from a multi-particle dynamic system point of view" (Macaron-Net), 2019.</li>
+<li>Reference code: <code>vdd/models.py</code> (conformer_block_params, xlsr_conformer_backend_params, tcm_attention) · tests: <code>tests/test_vdd.py</code> (test_ch19_conformer_tcm).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("19");</script>
+</body>
+</html>

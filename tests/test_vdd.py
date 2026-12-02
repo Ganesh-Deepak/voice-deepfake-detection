@@ -320,6 +320,12 @@ def test_ch19_conformer_tcm():
     out = tcm_attention(r.normal(size=(B, N, D)), r.normal(size=(D, 3 * D)) * .05, r.normal(size=(D, D)) * .05,
                         r.normal(size=(D // H, D)) * .1, np.zeros(D), np.zeros((H, D)), H)
     assert out.shape == (B, N, D)
+    for H_, inc in ((4, 5976), (6, 4512), (8, 3924)):
+        assert conformer_block_params(144, heads=H_, tcm=True)["tcm_extra"] == inc
+    args = (r.normal(size=(D, 3 * D)) * .05, r.normal(size=(D, D)) * .05, r.normal(size=(D // H, D)) * .1, np.zeros(D), np.zeros((H, D)), H)
+    xx = r.normal(size=(1, N, D)); perm = np.r_[0, 1 + r.permutation(N - 1)]
+    o1, o2 = tcm_attention(xx, *args), tcm_attention(xx[:, perm], *args)
+    assert np.allclose(o1[:, 0], o2[:, 0]) and np.allclose(o1[:, perm], o2)   # CLS invariant, frames equivariant
 
 
 # ------------------------------------------------------------ Ch 20-21
@@ -347,6 +353,13 @@ def test_ch20_delta_rule():
                            r.normal(size=(T, N)), r.normal(size=(T, N)), np.ones(D))
     assert y.shape == (T, D) and hs.shape == (T, D, N)
     assert ssm_state_bytes(256, 16) == 16384
+    m = mamba_block_params(144)
+    assert m["total"] == 145440 and m["dt_rank"] == 9 and ssm_state_bytes(288, 16) == 18432
+    Ab, Bb = zoh(np.array([-1.0]), np.array([1.0]), 0.5)
+    assert close(Bb[0], 0.3935, 1e-4)
+    hl = np.log(0.5) / np.log(np.array([0.95122942, 0.90483742, 0.81873075]))
+    assert np.allclose(hl, [13.86, 6.93, 3.47], atol=0.01)
+    assert 12 * (18432 + 3456) == 262656 and 2 * 3000 * 144 * 4 * 12 == 41472000
 
 
 if __name__ == "__main__":

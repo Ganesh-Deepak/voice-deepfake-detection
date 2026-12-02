@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 20 — State Space Models: S4 to Mamba-2, Hydra and Gated DeltaNet</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>20 · State Space Models: S4 to Mamba-2, Hydra and Gated DeltaNet</h1>
+<p class="lead">Mamba-family layers replace attention with a <b>recurrence</b>: a state of fixed size updated once per frame. That makes them
+linear in sequence length and constant in inference memory, and it also makes them easy to misunderstand, because the state is hidden inside
+an optimised kernel. This chapter keeps every state explicit. It starts from a continuous linear system, discretises it exactly, shows that the
+same layer can be computed as a recurrence or as a convolution, then adds input-dependent parameters (Mamba), restricts their structure so the
+layer becomes a masked matrix product (Mamba-2), makes it bidirectional without heuristics (Hydra), and gives it the ability to overwrite memories
+(Gated DeltaNet). Each step is a numpy function that returns its full stack of states, and each equivalence is asserted by a test.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; IIR filters: a state updated by feedback<br><a href="ch07-speech.html">Ch&nbsp;07</a> &mdash; LPC, a linear recurrence with an explicit state<br><a href="ch12-transformer.html">Ch&nbsp;12</a> &mdash; attention as a (T, T) mixing matrix<div class="sep"></div><span class="k">Leads to</span><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; XLSR-Mamba, Fake-Mamba, XLSR-MamBo<div class="sep"></div><span class="k">Why this chapter</span>MamBo-3-Hydra-N3 is a stack of Hydra mixers and attention. You cannot evaluate it without knowing what a quasiseparable mixer computes.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in seven sentences</span>
+<p style="margin-bottom:0">A state space model maps an input sequence through a hidden state h of size N: h′(t) = Ah(t) + Bx(t), y(t) = Ch(t).
+Zero-order-hold discretisation with step Δ gives the exact recurrence h<sub>t</sub> = Āh<sub>t−1</sub> + B̄x<sub>t</sub> with Ā = e<sup>ΔA</sup>, which is also a causal
+convolution with kernel K[l] = CĀ<sup>l</sup>B̄; for negative A, Ā is a decay per step and Δ sets the memory length. Mamba makes Δ, B and C functions of the
+current input, so each frame decides how much to remember and how much to write; the state is a (D<sub>inner</sub>, N) array per layer (288 × 16 for a width-144
+model) and the convolution view is lost, so training uses a parallel scan. Mamba-2 restricts A to a scalar per head, which turns the layer into
+y = (L ∘ CBᵀ)X with L a lower-triangular decay mask: linear attention with a learned forgetting factor, state (N × head-dim) per head. A causal layer
+only sees the past; adding a backward scan by summation double-counts the diagonal, while Hydra builds a <b>quasiseparable</b> matrix from two shifted scans
+plus a free diagonal: QS(X) = shift(SS(X)) + flip(shift(SS(flip(X)))) + DX. Gated DeltaNet updates the state with the delta rule,
+S<sub>t</sub> = α<sub>t</sub>(I − β<sub>t</sub>k<sub>t</sub>k<sub>t</sub>ᵀ)S<sub>t−1</sub> + β<sub>t</sub>k<sub>t</sub>v<sub>t</sub>ᵀ, which overwrites the value stored under a key instead of adding to it. All of these cost
+O(T) per layer, against attention's O(T²), though at 201 frames that difference is modest (Chapter 12).</p>
+</div>
+
+<h2>20.1 · A continuous linear system</h2>
+
+<p>Start in continuous time, with a scalar input signal x(t) (think: one channel of a frame sequence) and a hidden state vector h(t) of size N:</p>
+
+<div class="mathblock">
+h′(t) = A h(t) + B x(t),&nbsp;&nbsp;&nbsp; y(t) = C h(t),&nbsp;&nbsp;&nbsp; A (N, N), B (N, 1), C (1, N)
+<span class="lbl">the state is the system's whole memory of the past: y(t) depends on the past only through h(t)</span>
+</div>
+
+<p>If A is diagonal with negative entries a<sub>n</sub>, each state component is a leaky integrator: without input it decays like e<sup>a<sub>n</sub>t</sup>, and the input
+keeps refilling it. N components with different decay rates keep N differently blurred summaries of the past. This is the same object as Chapter 2's
+IIR filter, written as a first-order vector system.</p>
+
+<h2>20.2 · Discretisation, derived</h2>
+
+<p>Frames arrive every Δ (in the model, Δ is a learned positive number, not a physical time). Assume x is constant over each step (zero-order hold).
+The ODE's exact solution over one step is</p>
+
+<div class="mathblock">
+h(t + Δ) = e<sup>ΔA</sup> h(t) + <span class="op">∫</span><sub>0</sub><sup>Δ</sup> e<sup>A(Δ−s)</sup> ds · B x<sub>t</sub> = e<sup>ΔA</sup> h(t) + A<sup>−1</sup>(e<sup>ΔA</sup> − I) B x<sub>t</sub>
+<br>
+⟹&nbsp;&nbsp; h<sub>t</sub> = Ā h<sub>t−1</sub> + B̄ x<sub>t</sub>,&nbsp;&nbsp; y<sub>t</sub> = C h<sub>t</sub>,&nbsp;&nbsp;&nbsp; Ā = e<sup>ΔA</sup>,&nbsp; B̄ = A<sup>−1</sup>(e<sup>ΔA</sup> − I)B
+<span class="lbl">exact for piecewise-constant input; for diagonal A everything is element-wise (vdd/ssm.py: zoh)</span>
+</div>
+
+<div class="example">
+<span class="t">Worked example: three state components, Δ = 0.1</span>
+<div class="step"><div class="i">1</div><div>A = diag(−0.5, −1, −2), B = [1, 1, 1]. Ā = e<sup>0.1A</sup> = [0.9512, 0.9048, 0.8187].</div></div>
+<div class="step"><div class="i">2</div><div>B̄ = (Ā − 1)/A · B = [0.0975, 0.0952, 0.0906] (<code>test_ch20_ssm_equivalences</code>). For small Δ, B̄ ≈ ΔB = 0.1, the Euler approximation that Mamba uses for B.</div></div>
+<div class="step"><div class="i">3</div><div>Memory: an input l steps ago is weighted by Ā<sup>l</sup>. Half-lives ln 0.5/ln Ā = 13.9, 6.9 and 3.5 steps: three time scales from one Δ.</div></div>
+<div class="step"><div class="i">4</div><div>Δ is a dial: with A = −1, Δ = 0.01 gives Ā = 0.990 (half-life 69 steps, input barely written), Δ = 1 gives 0.368 (0.69 steps), Δ = 5 gives 0.0067 (the state resets to the current input).</div></div>
+</div>
+
+<div data-viz="ssm"></div>
+
+<h2>20.3 · One layer, two computations: recurrence and convolution</h2>
+
+<p>Unroll the recurrence from h<sub>−1</sub> = 0:</p>
+
+<div class="mathblock">
+y<sub>t</sub> = <span class="op">Σ</span><sub>s=0</sub><sup>t</sup> C Ā<sup>t−s</sup> B̄ x<sub>s</sub> = (K ∗ x)<sub>t</sub>,&nbsp;&nbsp;&nbsp; K[l] = C Ā<sup>l</sup> B̄
+<span class="lbl">a linear time-invariant SSM IS a causal convolution with an (infinitely long, decaying) kernel: Chapter 2 again</span>
+</div>
+
+<pre><code>def lti_recurrent(Ab, Bb, C, u):          # explicit state: h (N,), all states returned    vdd/ssm.py
+    h = np.zeros(len(Ab)); hs, ys = [], []
+    for t in range(len(u)):
+        h = Ab * h + Bb * u[t]             # state update (diagonal Ā)
+        hs.append(h.copy()); ys.append(C @ h)
+    return np.array(ys), np.array(hs)       # (T,), (T, N)
+
+def lti_kernel(Ab, Bb, C, T):              # the same system as a kernel
+    return np.array([C @ (Ab**l * Bb) for l in range(T)])   # (T,)
+# test: lti_recurrent(...)[0] == np.convolve(u, lti_kernel(...))[:T]</code></pre>
+
+<p>This duality is what made <b>S4</b> (Gu, Goel and Ré 2022) practical: train with the convolution (computed with FFTs, Chapter 3, in
+O(T log T)), infer with the recurrence (O(1) per step). S4 also initialises A from the HiPPO theory so that the state optimally compresses the
+recent history. Its limitation is the one in the name of the next section: the system is <b>time-invariant</b>. Ā, B̄, C are the same for every
+frame, so the layer cannot decide, based on content, to remember this frame and ignore that one.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · LTI state space models">
+  <div class="qitem" data-answer="2">
+    <div class="qq">An LTI SSM has N = 64 state components per channel and D = 256 channels. What is its inference memory per layer, independent of sequence length, in fp32?</div>
+    <div class="opts"><div class="opt">256 × 4 bytes</div><div class="opt">T × 256 × 4 bytes</div><div class="opt">64 × 256 × 4 = 65,536 bytes</div><div class="opt">64 × 64 × 4 bytes</div></div>
+    <div class="expl"><b>Answer.</b> One N-vector per channel: (D, N) = (256, 64) numbers. It does not grow with T, unlike an attention KV cache (2 × T × D per layer).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">With A = −2 and Δ = 0.5, what are Ā and the half-life in steps?</div>
+    <div class="opts"><div class="opt">Ā = e<sup>−1</sup> = 0.368; half-life 0.69 steps</div><div class="opt">Ā = 0.5; 1 step</div><div class="opt">Ā = −1; never</div><div class="opt">Ā = 0.905; 7 steps</div></div>
+    <div class="expl"><b>Answer.</b> Ā = e<sup>ΔA</sup> = e<sup>−1</sup>. Half-life ln 0.5 / ln 0.368 = 0.69: the state forgets most of a frame within one step. Only the product ΔA matters for Ā.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why could S4 be trained as a convolution, but Mamba cannot?</div>
+    <div class="opts"><div class="opt">Mamba has no state</div><div class="opt">Mamba is non-linear in x</div><div class="opt">Mamba uses complex numbers</div><div class="opt">S4's Ā, B̄, C are the same at every step, so the kernel K[l] = CĀ<sup>l</sup>B̄ exists; Mamba's depend on the input frame, so there is no single kernel</div></div>
+    <div class="expl"><b>Answer.</b> A convolution requires time invariance. Mamba's scan is still linear in x for fixed parameters, but the parameters vary with t; it is trained with a parallel scan instead (§20.4).</div>
+  </div>
+</div>
+
+<h2>20.4 · Mamba: selective state spaces</h2>
+
+<p>Mamba (Gu and Dao 2024) makes three of the four parameters functions of the current input x<sub>t</sub> (a D-vector, after a projection and a short
+convolution):</p>
+
+<div class="mathblock">
+Δ<sub>t</sub> = softplus( Linear<sub>Δ</sub>(x<sub>t</sub>) ) ∈ ℝ<sup>D</sup>,&nbsp;&nbsp; B<sub>t</sub> = Linear<sub>B</sub>(x<sub>t</sub>) ∈ ℝ<sup>N</sup>,&nbsp;&nbsp; C<sub>t</sub> = Linear<sub>C</sub>(x<sub>t</sub>) ∈ ℝ<sup>N</sup>,&nbsp;&nbsp; A = −exp(A<sub>log</sub>) ∈ ℝ<sup>D×N</sup> (fixed, learned)
+<br>
+h<sub>t</sub>[d, n] = exp(Δ<sub>t</sub>[d]·A[d, n]) · h<sub>t−1</sub>[d, n] + Δ<sub>t</sub>[d]·B<sub>t</sub>[n]·x<sub>t</sub>[d],&nbsp;&nbsp;&nbsp; y<sub>t</sub>[d] = <span class="op">Σ</span><sub>n</sub> C<sub>t</sub>[n]·h<sub>t</sub>[d, n] + D[d]·x<sub>t</sub>[d]
+<span class="lbl">the state h<sub>t</sub> has shape (D, N): N numbers per channel. B<sub>t</sub> and C<sub>t</sub> are shared across channels; Δ<sub>t</sub> is per channel</span>
+</div>
+
+<pre><code>def selective_scan(x, delta, A, Bs, Cs, Dskip):        # vdd/ssm.py, one sequence
+    # x (T, D), delta (T, D) > 0, A (D, N) < 0, Bs, Cs (T, N), Dskip (D,)
+    T, D = x.shape; N = A.shape[1]
+    h = np.zeros((D, N))                                 # THE state: explicit, (D, N)
+    hs, y = np.zeros((T, D, N)), np.zeros((T, D))
+    for t in range(T):
+        Abar = np.exp(delta[t][:, None] * A)              # (D, N)  per-channel, per-component decay at step t
+        h = Abar * h + delta[t][:, None] * Bs[t][None, :] * x[t][:, None]   # (D, N)  decay, then write
+        hs[t] = h                                         # keep every state, so tests can inspect them
+        y[t] = h @ Cs[t] + Dskip * x[t]                   # (D,)    read with C_t, plus skip
+    return y, hs                                          # (T, D), (T, D, N)</code></pre>
+
+<p>What selection buys: a frame with large Δ<sub>t</sub> overwrites the state (Ā → 0) and is remembered strongly; a frame with small Δ<sub>t</sub> barely
+touches it (Ā → 1, Δ·B → 0) and the state carries the past through unchanged. B<sub>t</sub> chooses <i>which</i> state components to write, C<sub>t</sub> which to
+read. For a detector this means the layer can skip over silence, or latch onto an artifact and carry it to the end of the clip.</p>
+
+<p><b>Training without a convolution.</b> The update h<sub>t</sub> = a<sub>t</sub> ⊙ h<sub>t−1</sub> + b<sub>t</sub> is a composition of affine maps, and composing (a<sub>1</sub>, b<sub>1</sub>) then
+(a<sub>2</sub>, b<sub>2</sub>) gives (a<sub>2</sub>a<sub>1</sub>, a<sub>2</sub>b<sub>1</sub> + b<sub>2</sub>), an associative operation. A parallel prefix scan computes all T states in O(log T) parallel
+steps; Mamba's CUDA kernel fuses it so that the (T, D, N) state stack is never written to slow memory.</p>
+
+<h3>The Mamba block</h3>
+
+<pre><code class="nohl">x  (B, T, d)
+in_proj  Linear(d -> 2·E·d, no bias), split    u (B, T, Ed),  z (B, T, Ed)       E = expand = 2
+u  -> causal depthwise Conv1d(Ed, kernel 4) -> SiLU                            (B, T, Ed)
+x_proj   Linear(Ed -> dt_rank + 2N)  ->  Δ_low (dt_rank), B_t (N), C_t (N)       dt_rank = ceil(d/16)
+dt_proj  Linear(dt_rank -> Ed), softplus  ->  Δ_t (B, T, Ed)
+selective scan with A (Ed, N), D (Ed)       state (B, Ed, N)  ->  y (B, T, Ed)
+y ⊙ SiLU(z)                                                                     (B, T, Ed)   gate
+out_proj Linear(Ed -> d, no bias)                                               (B, T, d)</code></pre>
+
+<div class="example">
+<span class="t">Worked example: a Mamba block at d = 144 (XLSR-Mamba's width), E = 2, N = 16</span>
+<div class="step"><div class="i">1</div><div>Inner width Ed = 288; dt_rank = ⌈144/16⌉ = 9.</div></div>
+<div class="step"><div class="i">2</div><div>Parameters: in_proj 144 × 576 = 82,944; conv 288 × 4 + 288 = 1,440; x_proj 288 × (9 + 32) = 11,808; dt_proj 9 × 288 + 288 = 2,880; A<sub>log</sub> 288 × 16 = 4,608; D 288; out_proj 288 × 144 = 41,472. Total <b>145,440</b> (<code>mamba_block_params</code>), versus 83,088 for the MHSA of the same width (Chapter 12) and 552,672 for a whole Conformer block.</div></div>
+<div class="step"><div class="i">3</div><div>Inference state per layer: SSM state 288 × 16 = 4,608 numbers (18,432 bytes in fp32) plus the conv state, the last 3 inputs of 288 channels (3,456 bytes). Constant for any length.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · Mamba">
+  <div class="qitem" data-answer="1">
+    <div class="qq">In a Mamba layer with Ed = 288 and N = 16, processing (B, 201, 144), what is the shape of the state stack if you materialise every step?</div>
+    <div class="opts"><div class="opt">(B, 201, 144)</div><div class="opt">(B, 201, 288, 16)</div><div class="opt">(B, 288, 16)</div><div class="opt">(B, 201, 201)</div></div>
+    <div class="expl"><b>Answer.</b> One (288, 16) state per step. The fused kernel avoids writing it out (that is 926,208 numbers per clip per layer); only the final state (B, 288, 16) is needed for streaming inference.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">A frame produces Δ<sub>t</sub> ≈ 0 in every channel. What does the layer do at that step?</div>
+    <div class="opts"><div class="opt">Resets the state</div><div class="opt">Outputs zero</div><div class="opt">Doubles the state</div><div class="opt">Keeps the state almost unchanged (Ā ≈ 1) and writes almost nothing (ΔB ≈ 0): the frame is skipped; the output is C<sub>t</sub>h + Dx<sub>t</sub></div></div>
+    <div class="expl"><b>Answer.</b> Small Δ means "ignore this input, keep memory". The output is not zero: the read and the skip still act. A reset is large Δ.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why is the composition of two steps (a<sub>1</sub>, b<sub>1</sub>), (a<sub>2</sub>, b<sub>2</sub>) equal to (a<sub>2</sub>a<sub>1</sub>, a<sub>2</sub>b<sub>1</sub> + b<sub>2</sub>), and why does that matter?</div>
+    <div class="opts"><div class="opt">Applying h → a<sub>1</sub>h + b<sub>1</sub> then h → a<sub>2</sub>h + b<sub>2</sub> gives a<sub>2</sub>a<sub>1</sub>h + a<sub>2</sub>b<sub>1</sub> + b<sub>2</sub>; this operator is associative, so all prefixes can be computed with a parallel scan in log T depth</div><div class="opt">It makes the scan non-linear</div><div class="opt">It allows an FFT</div><div class="opt">It removes the state</div></div>
+    <div class="expl"><b>Answer.</b> Associativity is the whole trick behind parallel training of linear recurrences. An FFT needs time invariance, which selection removes.</div>
+  </div>
+</div>
+
+<h2>20.5 · Mamba-2: the state space dual</h2>
+
+<p>Mamba-2 (Dao and Gu 2024) restricts the transition to a <b>scalar times the identity</b> per head: every state component in a head decays by the same
+a<sub>t</sub> ∈ (0, 1). Rename B<sub>t</sub> → k<sub>t</sub>, C<sub>t</sub> → q<sub>t</sub> and the input x<sub>t</sub> → v<sub>t</sub> (a head-dim vector), and stack the per-channel states of a head into a matrix:</p>
+
+<div class="mathblock">
+S<sub>t</sub> = a<sub>t</sub> S<sub>t−1</sub> + k<sub>t</sub> v<sub>t</sub>ᵀ,&nbsp;&nbsp;&nbsp; y<sub>t</sub> = S<sub>t</sub>ᵀ q<sub>t</sub>,&nbsp;&nbsp;&nbsp; S<sub>t</sub> (N, P)
+<span class="lbl">N = d_state, P = head dim. Without decay (a = 1) this is linear attention; a<sub>t</sub> is a learned, input-dependent forgetting factor</span>
+</div>
+
+<p>Unrolling gives y<sub>t</sub> = Σ<sub>s≤t</sub> (Π<sub>r=s+1</sub><sup>t</sup> a<sub>r</sub>)(q<sub>t</sub>·k<sub>s</sub>) v<sub>s</sub>, so the whole layer is one masked matrix product:</p>
+
+<div class="mathblock">
+Y = ( L ∘ Q Kᵀ ) V,&nbsp;&nbsp;&nbsp; L[t, s] = <span class="op">Π</span><sub>r=s+1</sub><sup>t</sup> a<sub>r</sub> for s ≤ t, else 0
+<span class="lbl">L is lower triangular and "1-semiseparable": every submatrix below the diagonal has rank 1. This is the state space duality (SSD)</span>
+</div>
+
+<pre><code>def ssd_recurrent(q, k, v, a):            # q, k (T, N), v (T, P), a (T,)       vdd/ssm.py
+    S = np.zeros((k.shape[1], v.shape[1]))                     # state (N, P), explicit
+    ys, Ss = [], []
+    for t in range(len(a)):
+        S = a[t] * S + np.outer(k[t], v[t]); Ss.append(S.copy()); ys.append(q[t] @ S)
+    return np.array(ys), np.array(Ss)                         # (T, P), (T, N, P)
+
+def ssd_matrix(q, k, v, a):                # the same map, no recurrence
+    c = np.concatenate([[0.0], np.cumsum(np.log(a))])        # cumulative log-decay
+    L = np.tril(np.exp(c[1:, None] - c[None, 1:]))           # (T, T): L[t, s] = prod a[s+1..t]
+    return (L * (q @ k.T)) @ v                                # (T, P)
+# test: ssd_recurrent(...)[0] == ssd_matrix(...)   (test_ch20_ssm_equivalences)</code></pre>
+
+<p>The duality is what makes Mamba-2 fast: within a chunk of frames it computes the matrix form with matrix multiplications (tensor cores), and between
+chunks it passes the (N, P) state. XLSR-MamBo uses d_state = 64 and head dimension 32 for its Mamba-2, Hydra and Gated DeltaNet layers; at model
+width 128 with expansion 2 that is 8 heads, each with a 64 × 32 state, 16,384 numbers per layer.</p>
+
+<h2>20.6 · Bidirectionality, and Hydra's quasiseparable mixer</h2>
+
+<p>A detector sees the whole clip, so causality is an unnecessary restriction: a frame's evidence may depend on what comes after it. The simplest fix
+runs a second scan on the time-reversed sequence and <b>adds</b> the outputs: SS(X) + flip(SS(flip(X))). In matrix form, the forward scan is a lower
+triangular matrix M<sub>f</sub> and the reversed scan an upper triangular M<sub>b</sub>; both include the diagonal, so the diagonal entry q<sub>t</sub>·k<sub>t</sub> is counted twice and
+cannot be chosen independently of the keys and queries (<code>add_bidirectional_matrix</code>; the test checks the diagonal equals 2q<sub>t</sub>·k<sub>t</sub>).</p>
+
+<p>Hydra (Hwang et al. 2024) asks what matrix class generalises "semiseparable" to two directions, and answers: <b>quasiseparable</b> matrices, whose strictly
+lower part and strictly upper part are each semiseparable and whose diagonal is free. It is computed with two shifted scans and a diagonal term:</p>
+
+<div class="mathblock">
+QS(X) = shift( SS(X) ) + flip( shift( SS( flip(X) ) ) ) + D X
+<span class="lbl">shift: move the scan's output one step so frame t uses states up to t − 1 (drops the diagonal); flip: reverse time; D = diag(δ<sub>1</sub>, …, δ<sub>T</sub>) a free, input-dependent diagonal</span>
+</div>
+
+<pre><code>def hydra_matrix(q, k, af, ab, delta):     # (T, T) mixer, built explicitly       vdd/ssm.py
+    Mf = semiseparable_matrix(q, k, af)                          # lower triangular, incl. diagonal
+    Mb = semiseparable_matrix(q[::-1], k[::-1], ab)[::-1, ::-1]  # upper triangular, incl. diagonal
+    return np.tril(Mf, -1) + np.triu(Mb, 1) + np.diag(delta)     # strictly lower + strictly upper + free diagonal
+# hydra_apply(q, k, v, af, ab, delta) computes M @ v with two shifted scans, never forming M;
+# test: hydra_matrix(...) @ v == hydra_apply(...)</code></pre>
+
+<p>Hydra's paper argues that quasiseparable mixers are strictly more expressive than the sum of two semiseparable ones, and the XLSR-MamBo paper relies on
+exactly this property to explain why Hydra, with native bidirectionality, does better than the "heuristic dual-branch strategies" of earlier Mamba detectors
+(Chapter 21). The cost is the same as two scans.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · SSD and Hydra">
+  <div class="qitem" data-answer="2">
+    <div class="qq">For a Mamba-2 head with d_state 64 and head dimension 32, what is the state shape, and what is the shape of the equivalent mixing matrix over a 208-frame sequence?</div>
+    <div class="opts"><div class="opt">(32, 64) and (64, 64)</div><div class="opt">(208, 32) and (208, 208)</div><div class="opt">(64, 32) and (208, 208), lower triangular</div><div class="opt">(64, 32) and (208, 64)</div></div>
+    <div class="expl"><b>Answer.</b> S is (N, P) = (64, 32); the dual form mixes frames with a (T, T) = (208, 208) lower-triangular matrix L ∘ QKᵀ, the same shape as causal attention's weights.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">What goes wrong on the diagonal when a forward and a backward SSD are simply added?</div>
+    <div class="opts"><div class="opt">Both include the current frame, so its self-interaction q<sub>t</sub>·k<sub>t</sub> is counted twice and is tied to q and k instead of being a free parameter</div><div class="opt">The diagonal becomes zero</div><div class="opt">The matrix becomes non-square</div><div class="opt">Nothing</div></div>
+    <div class="expl"><b>Answer.</b> Hydra shifts both scans to make them strictly triangular, then adds a separate diagonal D, so the self-term is chosen independently.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">How does Hydra compute QS(X) without forming the T × T matrix?</div>
+    <div class="opts"><div class="opt">With attention</div><div class="opt">With an FFT</div><div class="opt">It cannot</div><div class="opt">Two linear scans (one on the reversed sequence), each shifted by one step, plus an element-wise diagonal term: O(T) in time and memory</div></div>
+    <div class="expl"><b>Answer.</b> That is <code>hydra_apply</code>; the test checks it equals the explicit matrix product.</div>
+  </div>
+</div>
+
+<h2>20.7 · Gated DeltaNet: overwriting memories</h2>
+
+<p>Linear attention and Mamba-2 only ever <b>add</b> k<sub>t</sub>v<sub>t</sub>ᵀ to the state (after decay). If two frames write different values under the same key,
+the state stores their sum, and reading with that key returns a blend. The <b>delta rule</b> instead treats the state as an associative memory trained
+online: before writing, remove what is currently stored under k<sub>t</sub>. Gated DeltaNet (Yang, Kautz and Hatamizadeh 2025) combines it with Mamba-2's
+decay:</p>
+
+<div class="mathblock">
+S<sub>t</sub> = α<sub>t</sub> ( I − β<sub>t</sub> k<sub>t</sub> k<sub>t</sub>ᵀ ) S<sub>t−1</sub> + β<sub>t</sub> k<sub>t</sub> v<sub>t</sub>ᵀ,&nbsp;&nbsp;&nbsp; y<sub>t</sub> = S<sub>t</sub>ᵀ q<sub>t</sub>,&nbsp;&nbsp; ‖k<sub>t</sub>‖ = 1
+<span class="lbl">α<sub>t</sub> ∈ (0, 1) decays everything; β<sub>t</sub> ∈ (0, 1) is the write strength; (I − βkkᵀ) erases the component of the state along k<sub>t</sub> before the new write</span>
+</div>
+
+<p>(The paper writes the state as (d<sub>v</sub>, d<sub>k</sub>) and multiplies on the right; the form above is its transpose, matching the (N, P) convention of
+§20.5 and the XLSR-MamBo paper's notation.) With β = 1 and α = 1, the update is S ← (I − kkᵀ)S + kvᵀ: the old value stored under k is replaced exactly
+by v.</p>
+
+<div class="example">
+<span class="t">Worked example: write twice under the same key</span>
+<div class="step"><div class="i">1</div><div>Key k = e<sub>1</sub> (unit vector), write v<sub>1</sub> = [1, 0] then v<sub>2</sub> = [0, 1]; read with q = e<sub>1</sub>.</div></div>
+<div class="step"><div class="i">2</div><div>Linear attention / SSD (a = 1): S = e<sub>1</sub>v<sub>1</sub>ᵀ + e<sub>1</sub>v<sub>2</sub>ᵀ, read gives <b>[1, 1]</b>: a blend of both writes.</div></div>
+<div class="step"><div class="i">3</div><div>Delta rule (α = β = 1): after the second write, S = (I − e<sub>1</sub>e<sub>1</sub>ᵀ)e<sub>1</sub>v<sub>1</sub>ᵀ + e<sub>1</sub>v<sub>2</sub>ᵀ = e<sub>1</sub>v<sub>2</sub>ᵀ, read gives <b>[0, 1]</b>: the latest value. With three orthogonal keys, the delta rule recalls each stored value exactly (<code>test_ch20_delta_rule</code>).</div></div>
+</div>
+
+<p>The XLSR-MamBo paper evaluates Gated DeltaNet as one of its four SSM variants: it was often best at shallow depth (N = 1) and least stable across
+checkpoints (Chapter 21).</p>
+
+<h2>20.8 · Costs and what they mean for detectors</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>mixer over T frames, width d</th><th>training compute</th><th>inference memory per layer</th><th>direction</th></tr></thead>
+<tbody>
+<tr><td>self-attention</td><td>O(T²d)</td><td>KV cache 2Td</td><td>bidirectional</td></tr>
+<tr><td>S4 (LTI)</td><td>O(T log T · d) via FFT</td><td>(d, N)</td><td>causal</td></tr>
+<tr><td>Mamba (S6)</td><td>O(T·d·N) parallel scan</td><td>(Ed, N) + conv state</td><td>causal</td></tr>
+<tr><td>Mamba-2 (SSD)</td><td>O(T·d·N), chunked matmuls</td><td>heads × (N, P)</td><td>causal</td></tr>
+<tr><td>Hydra</td><td>2 × SSD</td><td>— (needs the whole sequence)</td><td>bidirectional, quasiseparable</td></tr>
+<tr><td>Gated DeltaNet</td><td>O(T·d·N), chunked (WY form)</td><td>heads × (N, P)</td><td>causal</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Two caveats keep this honest for detection. At T ≈ 200, attention's T² term is small (Chapter 12), so the speed advantage of an SSM backend is
+modest, and the backend is a small part of a system whose 300M-parameter encoder uses attention anyway. And a bidirectional mixer such as Hydra
+cannot stream: it needs the whole sequence, like attention. The reasons to use these layers in detectors are therefore mostly about <b>inductive bias</b>
+(a recurrence that can carry local evidence across the clip, decays and gates chosen per frame) rather than raw cost.</p>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>h′ = Ah + Bx → ZOH: Ā = e<sup>ΔA</sup>, B̄ = A<sup>−1</sup>(Ā − I)B; recurrence h<sub>t</sub> = Āh<sub>t−1</sub> + B̄x<sub>t</sub> ≡ convolution with CĀ<sup>l</sup>B̄ when time-invariant.</li>
+<li>Mamba: Δ<sub>t</sub>, B<sub>t</sub>, C<sub>t</sub> from x<sub>t</sub>; state (Ed, N) per layer; parallel scan. d = 144 block: 145,440 parameters, 18 KB of state.</li>
+<li>Mamba-2: S<sub>t</sub> = a<sub>t</sub>S<sub>t−1</sub> + k<sub>t</sub>v<sub>t</sub>ᵀ ≡ Y = (L ∘ QKᵀ)V. Hydra: shift(SS(X)) + flip(shift(SS(flip X))) + DX, a quasiseparable mixer with a free diagonal.</li>
+<li>Gated DeltaNet: S<sub>t</sub> = α<sub>t</sub>(I − β<sub>t</sub>k<sub>t</sub>k<sub>t</sub>ᵀ)S<sub>t−1</sub> + β<sub>t</sub>k<sub>t</sub>v<sub>t</sub>ᵀ: overwrite instead of accumulate.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">20.1</span><span class="ti">Derive and check ZOH</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Derive B̄ for scalar a = −1, Δ = 0.5, b = 1 by integrating the ODE over one step with constant input. Compare with the Euler approximation ΔB and with
+<code>zoh</code>. When is Euler accurate?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>B̄ = (e<sup>−0.5</sup> − 1)/(−1) = 0.3935; Euler gives 0.5. Euler is accurate when |ΔA| ≪ 1 (the exponential is nearly linear). Mamba uses exact Ā and Euler B̄; the error is absorbed by
+learning, since B<sub>t</sub> is produced by a trained linear layer anyway.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">20.2</span><span class="ti">A parallel scan</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement the Hillis–Steele inclusive scan over pairs (a<sub>t</sub>, b<sub>t</sub>) with the operator (a<sub>1</sub>, b<sub>1</sub>) ∘ (a<sub>2</sub>, b<sub>2</sub>) = (a<sub>2</sub>a<sub>1</sub>, a<sub>2</sub>b<sub>1</sub> + b<sub>2</sub>), vectorised in
+numpy (log<sub>2</sub>T doubling steps), and check that its b-component equals the states of <code>selective_scan</code> for one channel and one state component.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>At step s, every position t ≥ 2<sup>s</sup> combines with position t − 2<sup>s</sup>. After ⌈log<sub>2</sub>T⌉ steps, b<sub>t</sub> = h<sub>t</sub>. With a<sub>t</sub> = exp(Δ<sub>t</sub>A) and b<sub>t</sub> = Δ<sub>t</sub>B<sub>t</sub>x<sub>t</sub> it matches the
+loop to 10<sup>−12</sup>. Work is O(T log T) in this simple version; work-efficient (Blelloch) scans are O(T).</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">20.3</span><span class="ti">Predict, then measure: what selection can do that LTI cannot</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Task: a sequence of 200 noise frames with one "marker" frame at a random position; the target at the last step is the marker's value. Fit (a) an LTI SSM
+(fixed Ā, B̄, C) and (b) a selective scan whose Δ<sub>t</sub> is a learned function of the frame, both with N = 4. Predict which solves it.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The LTI model cannot: its weight on a frame depends only on its distance from the end, so it blends the marker with noise. The selective model can set large Δ on the
+marker (write it) and tiny Δ elsewhere (preserve it). This "selective copying" task is the motivating example of the Mamba paper, and the reason selection matters for
+carrying a localised artifact to the end of a clip.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">20.4</span><span class="ti">Hydra versus added scans</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>For random q, k, decays and T = 8, form <code>hydra_matrix</code> and <code>add_bidirectional_matrix</code>. Show that the second's diagonal is 2q<sub>t</sub>·k<sub>t</sub>, and find a
+target 8 × 8 matrix (for example a symmetric tridiagonal one with a large free diagonal) that Hydra's structure can represent more closely than the sum of two scans
+with the same q, k.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>With the diagonal free, Hydra can match any desired self-weight while using q, k for the off-diagonal structure; the added form must reproduce the diagonal through
+2q<sub>t</sub>·k<sub>t</sub>, constraining q and k. Fit both by least squares over q, k, decays (and δ for Hydra): Hydra's residual is lower.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">20.5</span><span class="ti">Memory of a streaming Mamba detector</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>A causal Mamba back end with 12 layers at d = 144 (E = 2, N = 16) runs on a stream of SSL frames. What is its total recurrent state in fp32? Compare with a
+12-layer attention back end's KV cache after 60 s of audio (3,000 frames).</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Per layer 18,432 + 3,456 = 21,888 bytes; 12 layers: 262,656 bytes (0.26 MB), constant. Attention: 2 × 3,000 × 144 × 4 × 12 = 41.5 MB and growing. (The SSL encoder in front
+is not streaming in its standard form, which is the real obstacle to streaming detection.)</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">20.6</span><span class="ti">Delta rule as online regression</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Show that, with α = 1, the delta update S ← S + βk(v − Sᵀk)ᵀ is identical to S ← (I − βkkᵀ)S + βkvᵀ, and that it is one step of gradient descent with learning
+rate β on the loss ½‖Sᵀk − v‖².</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Expand: S + βkvᵀ − βk(kᵀS) = (I − βkkᵀ)S + βkvᵀ. The gradient of ½‖Sᵀk − v‖² with respect to S is k(Sᵀk − v)ᵀ, so S − β·grad gives the same update. Gated DeltaNet is
+a fast-weight memory trained by SGD at every frame, with α as weight decay.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>A. Gu, K. Goel and C. Ré, "Efficiently modeling long sequences with structured state spaces" (S4), ICLR 2022, <a href="https://arxiv.org/abs/2111.00396">arXiv:2111.00396</a>.</li>
+<li>A. Gu and T. Dao, "Mamba: linear-time sequence modeling with selective state spaces", COLM 2024, <a href="https://arxiv.org/abs/2312.00752">arXiv:2312.00752</a>.</li>
+<li>T. Dao and A. Gu, "Transformers are SSMs: generalized models and efficient algorithms through structured state space duality" (Mamba-2), ICML 2024, <a href="https://arxiv.org/abs/2405.21060">arXiv:2405.21060</a>.</li>
+<li>S. Hwang, A. Lahoti, T. Dao and A. Gu, "Hydra: bidirectional state space models through generalized matrix mixers", <a href="https://arxiv.org/abs/2407.09941">arXiv:2407.09941</a>.</li>
+<li>S. Yang, J. Kautz and A. Hatamizadeh, "Gated delta networks: improving Mamba2 with delta rule", ICLR 2025, <a href="https://arxiv.org/abs/2412.06464">arXiv:2412.06464</a>.</li>
+<li>G. E. Blelloch, "Prefix sums and their applications", 1990 (parallel scans).</li>
+<li>The companion course: <a class="xref" data-course="transformers" data-ch="22" href="/transformers-from-scratch/course/ch22-frontier.html">Transformers&nbsp;Ch&nbsp;22</a> (Mamba-2 hybrids in language models).</li>
+<li>Reference code: <code>vdd/ssm.py</code> (zoh, lti_recurrent, lti_kernel, selective_scan, ssd_recurrent, ssd_matrix, hydra_matrix, hydra_apply, add_bidirectional_matrix, gated_delta_recurrent) and <code>vdd/models.py</code> (mamba_block_params) · tests: <code>tests/test_vdd.py</code> (test_ch20_*).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("20");</script>
+</body>
+</html>
