@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 9 — Datasets, Protocols and Metrics</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>9 · Datasets, Protocols and Metrics</h1>
+<p class="lead">"0.81% EER on ASVspoof 2021 LA" packs a dataset, a protocol (what you may train on, what you are tested on)
+and a metric into one number. Each part has consequences that change how good a system really is: the training data
+of almost every published detector is one 2019 corpus built from 107 speakers; the test sets add codecs and unseen
+generators; and the equal error rate hides the operating point a real deployment would use. This chapter derives every
+metric you will see (EER, DCF and minDCF, actual DCF, Cllr, t-DCF) and computes them on score sets small enough to do by
+hand, then describes the datasets and the shortcut that made a famous one partly solvable by measuring silence.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch08-deepfakes.html">Ch&nbsp;08</a> &mdash; the attacks inside the datasets<br><a href="ch00-sampling.html">Ch&nbsp;00</a> &mdash; silence, padding and the pipeline<div class="sep"></div><span class="k">Leads to</span><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; calibration, fusion and generalisation<br><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; reading the results tables<div class="sep"></div><span class="k">Why this chapter</span>Every architecture chapter ends with a results table. This is the chapter that tells you what those numbers mean and what they do not.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">A countermeasure outputs a score per trial, higher meaning more bona fide, and a threshold τ
+turns scores into decisions with two error rates: P<sub>miss</sub>(τ), bona fide rejected, and P<sub>fa</sub>(τ), spoofs
+accepted. The <b>EER</b> is the rate at the τ where they are equal; it is threshold-free and prior-free, which makes it
+convenient and also unrealistic. A <b>DCF</b> weights the two errors by costs and priors; ASVspoof 5's normalised
+DCF(τ) = β·P<sub>miss</sub> + P<sub>fa</sub> with β = 1.9, and <b>minDCF</b> takes the best τ chosen with the answers known, while
+<b>actDCF</b> uses the threshold implied by treating scores as log-likelihood ratios and so also measures calibration, as does
+<b>Cllr</b>. The <b>t-DCF</b> of ASVspoof 2019/2021 scores the countermeasure in tandem with a fixed speaker verification
+system, which reduces to C<sub>1</sub>·P<sub>miss</sub> + C<sub>2</sub>·P<sub>fa</sub> with constants set by that system. Nearly all
+systems in this course train on ASVspoof 2019 LA (25,380 training utterances from VCTK speakers) and report on 2021 LA
+(codecs), 2021 DF (compression, new sources) and In-the-Wild (37.9 h of real-world celebrity audio). Silence duration alone
+reaches 15.1% EER on 2019 LA, so "good on ASVspoof" and "detects synthesis" are not the same claim.</p>
+</div>
+
+<h2>9.1 · Scores, thresholds and two kinds of error</h2>
+
+<p>Fix the convention used everywhere in this course: the detector outputs a real score s, higher means "more bona
+fide", and a trial is <b>accepted as bona fide</b> when s ≥ τ.</p>
+
+<div class="mathblock">
+P<sub>miss</sub>(τ) = <span class="frac"><span class="n">#{bona fide with s &lt; τ}</span><span class="d">#bona fide</span></span>&nbsp;&nbsp;&nbsp;&nbsp;
+P<sub>fa</sub>(τ) = <span class="frac"><span class="n">#{spoof with s ≥ τ}</span><span class="d">#spoof</span></span>
+<span class="lbl">raising τ trades false accepts for misses; vdd/metrics.py: error_curves evaluates both at every distinct threshold</span>
+</div>
+
+<p>Plotting P<sub>miss</sub> against P<sub>fa</sub> over all τ gives the <b>DET curve</b> (detection error trade-off). It is drawn
+on normal-deviate (probit) axes, Φ<sup>−1</sup>(P), on which two Gaussian score distributions with equal variance give a
+straight line, so DET curves of good systems are nearly straight and easy to compare.</p>
+
+<div data-viz="det"></div>
+
+<h2>9.2 · The equal error rate</h2>
+
+<p>The EER is the common value of the two error rates where they cross. On a finite set they rarely cross exactly at
+a threshold, so implementations take the threshold where |P<sub>miss</sub> − P<sub>fa</sub>| is smallest and report the mean of the
+two rates there (the ASVspoof reference code does the same).</p>
+
+<div class="example">
+<span class="t">Worked example: an EER by hand</span>
+<p>Five bona fide scores [2.1, 1.7, 0.9, 0.4, 1.3] and eight spoof scores [−1.2, 0.5, −0.3, 1.0, −2.0, 0.1, −0.8, 0.2].</p>
+<div class="step"><div class="i">1</div><div>Sort all 13 scores and sweep τ upward. At τ just above 0.2: no bona fide below τ (P<sub>miss</sub> = 0/5), spoofs at or above it are 0.5 and 1.0 (P<sub>fa</sub> = 2/8 = 0.25).</div></div>
+<div class="step"><div class="i">2</div><div>Just above 0.4: bona fide 0.4 is now rejected (P<sub>miss</sub> = 0.2); P<sub>fa</sub> still 0.25. |0.2 − 0.25| = 0.05, the smallest gap anywhere.</div></div>
+<div class="step"><div class="i">3</div><div>Just above 0.5: P<sub>miss</sub> 0.2, P<sub>fa</sub> 0.125 (gap 0.075). Just above 0.9: 0.4 and 0.125.</div></div>
+<div class="step"><div class="i">4</div><div>EER = (0.2 + 0.25)/2 = <b>22.5%</b> (<code>eer(bona, spoof)</code>, asserted). With 5 and 8 trials the "rate" moves in steps of 20% and 12.5%; real evaluations use tens of thousands of trials.</div></div>
+</div>
+
+<div class="box math-note">
+<span class="t">EER of Gaussian scores, in closed form</span>
+<p style="margin-bottom:0">If bona fide scores are N(d′, 1) and spoof scores N(0, 1), symmetry puts the crossing at τ = d′/2,
+where both error rates equal Φ(−d′/2). For d′ = 3 that is Φ(−1.5) = 6.68%; 20,000 simulated trials of each class give 6.56%
+(<code>test_ch09_metrics</code>). An EER of 1% corresponds to d′ = 4.65, 0.1% to d′ = 6.18: each factor of ten in EER costs about
+1.5 standard deviations of separation.</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · error rates and EER">
+  <div class="qitem" data-answer="1">
+    <div class="qq">A detector is evaluated on 7,355 bona fide and 63,882 spoofed trials. It reports EER 1.00%. Roughly how many errors of each kind occur at the EER threshold?</div>
+    <div class="opts"><div class="opt">About 712 of each</div><div class="opt">About 74 misses and 639 false accepts</div><div class="opt">About 639 misses and 74 false accepts</div><div class="opt">Exactly 1% of all trials, 712 in total, split unknown</div></div>
+    <div class="expl"><b>Answer.</b> The two RATES are equal, not the counts: 1% of 7,355 ≈ 74 bona fide rejected, 1% of 63,882 ≈ 639 spoofs accepted. With imbalanced classes, equal rates imply very unequal counts, which is one reason operating-point metrics exist.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Every score of a detector is multiplied by 10 and shifted by −3. What happens to its EER?</div>
+    <div class="opts"><div class="opt">It drops by a factor of 10</div><div class="opt">It rises</div><div class="opt">It becomes undefined</div><div class="opt">Nothing: EER depends only on the ordering of scores</div></div>
+    <div class="expl"><b>Answer.</b> Any strictly increasing transformation preserves the ranking of every trial and so every (P<sub>miss</sub>, P<sub>fa</sub>) pair on the curve. EER, minDCF and the DET curve are invariant; actDCF and Cllr are not (§9.4).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Two Gaussian-score systems have EERs of 5% and 0.5%. How much more separation d′ does the second have?</div>
+    <div class="opts"><div class="opt">About 2.6 (d′ goes from 3.29 to 5.15)</div><div class="opt">10 times more</div><div class="opt">About 0.5</div><div class="opt">It cannot be compared</div></div>
+    <div class="expl"><b>Answer.</b> EER = Φ(−d′/2) ⇒ d′ = −2Φ<sup>−1</sup>(EER): 2 × 1.645 = 3.29 and 2 × 2.576 = 5.15. Each tenfold EER reduction needs roughly 1.5–2 more standard deviations of separation, which is why the last fractions of a percent are so hard.</div>
+  </div>
+</div>
+
+<h2>9.3 · Detection cost functions</h2>
+
+<p>A deployment cares about expected cost. Let π<sub>spf</sub> be the prior probability that a trial is spoofed, C<sub>miss</sub>
+the cost of rejecting a genuine user and C<sub>fa</sub> the cost of accepting a spoof. The expected cost at threshold τ is
+C<sub>miss</sub>(1 − π<sub>spf</sub>)P<sub>miss</sub>(τ) + C<sub>fa</sub>π<sub>spf</sub>P<sub>fa</sub>(τ). Divide by C<sub>fa</sub>π<sub>spf</sub> to get the
+<b>normalised DCF</b> of ASVspoof 5 Track 1:</p>
+
+<div class="mathblock">
+DCF(τ) = β · P<sub>miss</sub>(τ) + P<sub>fa</sub>(τ),&nbsp;&nbsp;&nbsp; β = <span class="frac"><span class="n">C<sub>miss</sub></span><span class="d">C<sub>fa</sub></span></span> · <span class="frac"><span class="n">1 − π<sub>spf</sub></span><span class="d">π<sub>spf</sub></span></span>
+<span class="lbl">ASVspoof 5: C<sub>miss</sub> = 1, C<sub>fa</sub> = 10, π<sub>spf</sub> = 0.05 ⇒ β = 0.1 × 19 = 1.9</span>
+</div>
+
+<p>A trivial system that accepts everything has P<sub>fa</sub> = 1, DCF = 1; one that rejects everything has DCF = β = 1.9. So
+DCF = 1 is the "no better than doing nothing useful" line (strictly, the normaliser is min(β, 1) = 1). Two versions:</p>
+<ul>
+<li><b>minDCF</b> = min<sub>τ</sub> DCF(τ): the cost at the best threshold, chosen knowing the labels. Like EER it depends only on the
+ranking. It was the primary Track 1 metric of ASVspoof 5.</li>
+<li><b>actDCF</b> = DCF(τ<sub>Bayes</sub>) with τ<sub>Bayes</sub> = −ln β: the cost actually incurred if the scores are treated as
+<b>log-likelihood ratios</b> and the Bayes-optimal threshold is applied. It is low only if the scores are calibrated.</li>
+</ul>
+
+<h3>Calibration and Cllr</h3>
+
+<p>A score is a calibrated LLR if s = ln p(s | bona fide)/p(s | spoof). For the Gaussian model above the LLR is exactly
+d′·s − d′²/2, a linear map of the raw score. Calibration does not change the ranking, so it leaves EER and minDCF untouched,
+but it makes the threshold −ln β correct.</p>
+
+<div class="mathblock">
+C<sub>llr</sub> = <span class="frac"><span class="n">1</span><span class="d">2 ln 2</span></span> [ mean<sub>bona</sub> ln(1 + e<sup>−s</sup>) + mean<sub>spoof</sub> ln(1 + e<sup>s</sup>) ]
+<span class="lbl">in bits; 1.0 for a system that always outputs 0 (no information); 0 for perfect, confident, correct LLRs</span>
+</div>
+
+<div class="example">
+<span class="t">Worked example: same ranking, very different actual cost</span>
+<p>20,000 bona fide scores from N(3, 1) and 20,000 spoof scores from N(0, 1) (seed 0).</p>
+<div class="step"><div class="i">1</div><div>EER 6.56%, minDCF <b>0.178</b>: properties of the ranking.</div></div>
+<div class="step"><div class="i">2</div><div>Treat the raw scores as LLRs: τ<sub>Bayes</sub> = −ln 1.9 = −0.642, far too low for these scores, so most spoofs (those above −0.64) are accepted. actDCF = <b>0.742</b>; Cllr = 0.636 bits.</div></div>
+<div class="step"><div class="i">3</div><div>Calibrate with s′ = 3s − 4.5 (the true LLR): actDCF = <b>0.179</b>, essentially minDCF, and Cllr = <b>0.241</b> bits. Nothing about the detector improved; only the mapping from score to decision did (<code>test_ch09_metrics</code>). Chapter 22 fits such a map with logistic regression on development data.</div></div>
+</div>
+
+<h3>The tandem DCF (ASVspoof 2019 and 2021)</h3>
+
+<p>In 2019 and 2021 the countermeasure (CM) was evaluated as a gate in front of a fixed automatic speaker verification (ASV)
+system. A spoof only hurts if the CM accepts it <i>and</i> the ASV system accepts it; a genuine target user is lost if the CM
+rejects them <i>or</i> the ASV system does. Working through the joint costs (Kinnunen et al. 2018, revised 2020) gives a cost
+that is linear in the CM's two error rates:</p>
+
+<div class="mathblock">
+t-DCF(τ) = C<sub>1</sub> P<sub>miss</sub><sup>cm</sup>(τ) + C<sub>2</sub> P<sub>fa</sub><sup>cm</sup>(τ),&nbsp;&nbsp; normalised by min(C<sub>1</sub>, C<sub>2</sub>)
+<br>
+C<sub>1</sub> = π<sub>tar</sub>(C<sub>miss</sub><sup>cm</sup> − C<sub>miss</sub><sup>asv</sup>P<sub>miss</sub><sup>asv</sup>) − π<sub>non</sub>C<sub>fa</sub><sup>asv</sup>P<sub>fa</sub><sup>asv</sup>,&nbsp;&nbsp;&nbsp; C<sub>2</sub> = C<sub>fa</sub><sup>cm</sup> π<sub>spoof</sub> (1 − P<sub>miss,spoof</sub><sup>asv</sup>)
+<span class="lbl">priors π<sub>tar</sub> = 0.9405, π<sub>non</sub> = 0.0095, π<sub>spoof</sub> = 0.05; costs C<sub>miss</sub> = 1, C<sub>fa</sub> = 10 for both systems</span>
+</div>
+
+<p>The ASV error rates are properties of the organisers' fixed ASV system at its own threshold. C<sub>2</sub> is large when the
+ASV system is fooled by spoofs (the CM matters more); C<sub>1</sub> shrinks when the ASV system already misses targets.</p>
+
+<div class="example">
+<span class="t">Worked example: computing C<sub>1</sub> and C<sub>2</sub></span>
+<div class="step"><div class="i">1</div><div>Perfect ASV that accepts every spoof: P<sub>miss</sub><sup>asv</sup> = P<sub>fa</sub><sup>asv</sup> = 0, spoofs accepted with probability 1. C<sub>1</sub> = 0.9405 × 1 = <b>0.9405</b>; C<sub>2</sub> = 10 × 0.05 × 1 = <b>0.5</b>.</div></div>
+<div class="step"><div class="i">2</div><div>A more typical ASV: P<sub>miss</sub><sup>asv</sup> = P<sub>fa</sub><sup>asv</sup> = 2.42%, and it accepts 30% of spoofs. C<sub>1</sub> = 0.9405 × (1 − 0.0242) − 0.0095 × 10 × 0.0242 = <b>0.9154</b>; C<sub>2</sub> = 10 × 0.05 × 0.30 = <b>0.15</b>.</div></div>
+<div class="step"><div class="i">3</div><div>With the d′ = 3 Gaussian CM scores above, min<sub>τ</sub>(C<sub>1</sub>P<sub>miss</sub> + C<sub>2</sub>P<sub>fa</sub>)/0.15 = <b>0.290</b>. Published min t-DCF values around 0.2 on 2021 LA (Chapters 17–21) reflect that challenge's own ASV error rates, which also set a floor: even a perfect CM cannot remove the ASV system's own errors from the C<sub>1</sub> term.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · costs and calibration">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A bank believes 1 call in 1,000 is a deepfake and that accepting one costs 100× more than annoying a genuine customer. What is β, and which error does the optimal system mostly avoid?</div>
+    <div class="opts"><div class="opt">β = 0.1; misses</div><div class="opt">β = 100; false accepts</div><div class="opt">β = 9.99; it tolerates few misses, accepting more false accepts per miss avoided</div><div class="opt">β = 1; both equally</div></div>
+    <div class="expl"><b>Answer.</b> β = (1/100) × (0.999/0.001) = 9.99. With β ≈ 10 a miss costs ten times a false accept in the normalised DCF, because genuine calls are so much more common. Rare-event priors push the threshold towards accepting; the high cost of a false accept pulls the other way, and here the prior wins.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Which metrics are unchanged if you replace every score s by 5s + 2?</div>
+    <div class="opts"><div class="opt">EER, minDCF and min t-DCF</div><div class="opt">actDCF and Cllr</div><div class="opt">All of them</div><div class="opt">None of them</div></div>
+    <div class="expl"><b>Answer.</b> The "min" metrics and EER choose the best threshold for whatever scale the scores have. actDCF and Cllr read the scores as LLRs on an absolute scale, so a monotone rescaling changes them.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">In the t-DCF, why can a perfect countermeasure not reach zero cost?</div>
+    <div class="opts"><div class="opt">The normalisation forbids it</div><div class="opt">Because C<sub>2</sub> is always positive</div><div class="opt">Spoofs always get through</div><div class="opt">The ASV system's own misses and false accepts on genuine trials remain, and they enter through C<sub>1</sub>'s definition; the t-DCF of a perfect CM reflects the ASV floor</div></div>
+    <div class="expl"><b>Answer.</b> The tandem cost includes errors the CM cannot affect. The normalised t-DCF of a perfect CM is 0 in the CM terms, but the published "absolute" tandem cost and the interpretation of C<sub>1</sub> both carry the ASV system's limits; that is why t-DCF values are only comparable under the same ASV system.</div>
+  </div>
+</div>
+
+<h2>9.4 · The datasets</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>dataset</th><th>contents</th><th>size</th><th>role in this course</th></tr></thead>
+<tbody>
+<tr><td><b>ASVspoof 2019 LA</b></td><td>VCTK speakers (107, 16 kHz, 16-bit); attacks A01–A19 (Ch 8)</td><td>train 2,580 bona fide + 22,800 spoof = 25,380; dev 2,548 + 22,296 = 24,844; eval 7,355 + 63,882 = 71,237</td><td>the training set of almost every system in Chapters 17–21</td></tr>
+<tr><td><b>ASVspoof 2021 LA</b></td><td>2019 eval attacks, transmitted over telephony channels (codecs, VoIP, PSTN)</td><td>181,566 eval trials</td><td>tests robustness to transmission</td></tr>
+<tr><td><b>ASVspoof 2021 DF</b></td><td>2019 eval data plus VCC 2018 and VCC 2020 sources, through compression codecs (mp3, m4a and others)</td><td>611,829 eval trials</td><td>tests unseen sources and compression</td></tr>
+<tr><td><b>In-the-Wild</b></td><td>58 politicians and celebrities; fakes collected from public videos, real clips from podcasts and speeches</td><td>37.9 h: 17.2 h fake, 20.7 h real; 31,778 utterances</td><td>tests real-world generalisation</td></tr>
+<tr><td><b>ASVspoof 5</b></td><td>crowdsourced, from Multilingual LibriSpeech English; attacks A01–A32 incl. adversarial; codecs C00–C11</td><td>much larger and more diverse than 2019</td><td>the current challenge; minDCF/actDCF/Cllr</td></tr>
+<tr><td><b>DFADD</b></td><td>diffusion (D1–D3) and flow-matching (F1–F2) TTS subsets</td><td>1,355 utterances per subset (as used by XLSR-MamBo)</td><td>tests modern generators</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">2019 counts from Wang et al. 2020; 2021 trial counts and DFADD as reported in the XLSR-MamBo paper; In-the-Wild from Müller et al. 2022;
+ASVspoof 5 from Wang et al. 2024.</p>
+
+<h3>The standard protocol, and why it is narrow</h3>
+<p>"Train on 2019 LA train, select checkpoints on 2019 LA dev, test on 2021 LA/DF and In-the-Wild" is the protocol behind
+every number in Chapters 17–21. It deliberately tests generalisation: the 2021 sets add channels and sources never seen in
+training, and In-the-Wild adds everything. Its weakness is the narrow training set: one read-speech corpus, 20 training
+speakers, a handful of attack systems, all clean. A model's In-the-Wild EER (typically 5–10% for the best single systems,
+versus under 1% on 2021 LA) is the more honest measure of what it learned.</p>
+
+<h2>9.5 · The silence shortcut</h2>
+
+<p>Müller et al. (2021) noticed that in ASVspoof 2019 LA the bona fide recordings have, on average, much longer leading and
+trailing silences than many attack outputs, since generators tend to emit speech with little or no silence around it. A
+classifier that sees <b>only the duration of the leading silence</b> reaches up to 85% accuracy and an EER of <b>15.1%</b>. And
+when silence is trimmed from the training and test data, the EER of RawNet2 rises from <b>3.6% to 15.5%</b>: part of what the
+model had learned was silence.</p>
+
+<div class="box gotcha">
+<span class="t">How to know your model is not measuring silence</span>
+<p style="margin-bottom:0">Evaluate with and without voice-activity trimming; report both. Check whether scores correlate with silence
+duration. Use crops from inside the speech region. Pad short clips by repetition, not zeros (Chapter 0), and keep the log epsilon
+consistent (Chapter 4). A detector that collapses when silence is removed has learned a dataset, not a phenomenon.</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 3 · datasets and protocols">
+  <div class="qitem" data-answer="1">
+    <div class="qq">A paper reports 0.8% EER on 2021 LA and 6% on In-the-Wild, both trained on 2019 LA. What is the most reasonable reading?</div>
+    <div class="opts"><div class="opt">The In-the-Wild set is mislabelled</div><div class="opt">The model generalises well to the codec conditions and attacks related to its training data, and much less to real-world generators and recording conditions</div><div class="opt">The model is overfitted to In-the-Wild</div><div class="opt">The numbers are not comparable at all</div></div>
+    <div class="expl"><b>Answer.</b> 2021 LA shares speakers, corpus and attacks with 2019; In-the-Wild shares none of that. The gap measures distribution shift. The model never saw In-the-Wild, so it cannot be overfitted to it.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">Why is a classifier using only leading-silence duration a problem for the dataset rather than a clever detector?</div>
+    <div class="opts"><div class="opt">Silence is always a valid cue</div><div class="opt">Because its EER is too high to matter</div><div class="opt">Silence duration is a property of how the corpus was recorded and generated, not of synthesis; an attacker controls it trivially by padding</div><div class="opt">Because it uses no neural network</div></div>
+    <div class="expl"><b>Answer.</b> A cue the attacker can remove at zero cost is not evidence of synthesis. 15.1% EER from a single scalar shows how much of the task is solvable without looking at speech.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">2021 DF has 611,829 trials. Why does evaluating a 300M-parameter detector on it take real planning?</div>
+    <div class="opts"><div class="opt">At ~4 s per trial that is ~680 hours of audio; at a few hundred clips per second on one GPU it takes about an hour, and scores must be written per trial with IDs for the official scorer</div><div class="opt">The files are encrypted</div><div class="opt">It requires the ASV system</div><div class="opt">It is not possible on one GPU</div></div>
+    <div class="expl"><b>Answer.</b> 611,829 × 4 s ≈ 2.45 × 10<sup>6</sup> s ≈ 680 h. Throughput, data loading and bookkeeping dominate. DF uses EER only (no tandem ASV scores), and one GPU is enough with batching.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Higher score = bona fide; accept if s ≥ τ. P<sub>miss</sub> and P<sub>fa</sub> trade against each other; the DET curve shows the trade.</li>
+<li>EER = crossing point; Gaussian scores: Φ(−d′/2). Invariant to monotone transforms, blind to the operating point.</li>
+<li>DCF = βP<sub>miss</sub> + P<sub>fa</sub> (β = 1.9 in ASVspoof 5); minDCF = best τ; actDCF and Cllr also test calibration. t-DCF = C<sub>1</sub>P<sub>miss</sub> + C<sub>2</sub>P<sub>fa</sub> with constants from a fixed ASV system.</li>
+<li>Train on 2019 LA (25,380 utts), test on 2021 LA/DF and In-the-Wild. Check for shortcuts: silence alone gives 15.1% EER.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">9.1</span><span class="ti">Implement EER and minDCF, then break them</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Implement <code>error_curves</code>, <code>eer</code> and <code>min_dcf</code> from scratch (sort once, cumulative sums). Check them on the toy set of §9.2.
+Then construct a score set where EER is 10% but minDCF is close to 1, and explain it.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>With β = 1.9 the cost is dominated by misses; a system whose miss rate stays high until P<sub>fa</sub> is large (for example 10% of bona fide scores far
+below every spoof) has DCF near 1 at every threshold except ones that accept almost all spoofs. EER, symmetric in the two errors, does not see this.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">9.2</span><span class="ti">Calibrate with logistic regression</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Split the Gaussian scores into dev and test halves. Fit s′ = a·s + b on dev by minimising the cross-entropy of a logistic model (labels 1 for bona
+fide), with a prior correction so that s′ is an LLR. Report a, b, and actDCF and Cllr on test before and after.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>With equal class counts no prior correction is needed and logistic regression recovers a ≈ 3, b ≈ −4.5 (the true LLR map for d′ = 3). On test,
+actDCF falls from about 0.74 to about 0.18 and Cllr from about 0.64 to about 0.24, matching the worked example. With unequal counts subtract the
+log of the training class ratio from b.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">9.3</span><span class="ti">Confidence intervals on an EER</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>An EER of 1% is measured on 7,355 bona fide trials. Approximately what is the binomial standard error of the miss rate at that threshold? How many
+bona fide trials would you need for ±0.05% (one standard error)?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>√(0.01 × 0.99/7355) = 0.00116, i.e. ±0.12% absolute. For 0.0005: n = 0.0099/0.0005² ≈ 39,600 bona fide trials. Differences of 0.1% between published
+EERs on 2019/2021 LA are often within noise, and trials are not independent (shared speakers), which widens the interval further.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">9.4</span><span class="ti">Predict, then measure: the silence baseline</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>If you have ASVspoof 2019 LA, compute the leading-silence duration of every training and evaluation file with an energy-based voice activity detector
+(frames under −50 dBFS relative to the file's peak). Fit a threshold on train, report eval EER. Predict the result from §9.5 first.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>An EER in the region of 15%, varying with the VAD threshold. Then trim silence from every file, retrain any small detector and compare: the drop tells you
+how much the detector relied on silence.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">9.5</span><span class="ti">t-DCF sensitivity</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Using <code>tdcf_constants</code>, compute C<sub>1</sub> and C<sub>2</sub> for an ASV system that accepts 10%, 30% and 60% of spoofs (P<sub>miss</sub><sup>asv</sup> = P<sub>fa</sub><sup>asv</sup> = 2.42%).
+Which CM error rate dominates the cost in each case?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>C<sub>1</sub> = 0.9154 in all cases; C<sub>2</sub> = 0.05, 0.15, 0.30. C<sub>1</sub> &gt; C<sub>2</sub> throughout, so CM misses (rejecting genuine users) weigh more per unit rate; as the ASV
+system becomes easier to fool, C<sub>2</sub> grows and false accepts matter more. Normalising by min(C<sub>1</sub>, C<sub>2</sub>) = C<sub>2</sub> means the t-DCF scale changes with the ASV system.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>T. Kinnunen et al., "t-DCF: a detection cost function for the tandem assessment of spoofing countermeasures and automatic speaker verification", Odyssey 2018, <a href="https://arxiv.org/abs/1804.09618">arXiv:1804.09618</a>; revised form in <i>IEEE/ACM TASLP</i> 28, 2020.</li>
+<li>X. Wang et al., "ASVspoof 2019", <a href="https://arxiv.org/abs/1911.01601">arXiv:1911.01601</a> · J. Yamagishi et al., "ASVspoof 2021", <a href="https://arxiv.org/abs/2109.00537">arXiv:2109.00537</a>.</li>
+<li>X. Wang et al., "ASVspoof 5: crowdsourced speech data, deepfakes, and adversarial attacks at scale", <a href="https://arxiv.org/abs/2408.08739">arXiv:2408.08739</a> (minDCF, actDCF, Cllr, a-DCF).</li>
+<li>N. M. Müller et al., "Does audio deepfake detection generalize?", Interspeech 2022, <a href="https://arxiv.org/abs/2203.16263">arXiv:2203.16263</a> (In-the-Wild).</li>
+<li>N. M. Müller et al., "Speech is silver, silence is golden: what do ASVspoof-trained models really learn?", ASVspoof 2021 workshop, <a href="https://arxiv.org/abs/2106.12914">arXiv:2106.12914</a>.</li>
+<li>N. Brümmer and J. du Preez, "Application-independent evaluation of speaker detection", <i>Computer Speech &amp; Language</i> 20, 2006 (Cllr, calibration).</li>
+<li>A. Martin et al., "The DET curve in assessment of detection task performance", Eurospeech 1997.</li>
+<li>Reference code: <code>vdd/metrics.py</code> (error_curves, eer, min_dcf, act_dcf, cllr, tdcf_constants, min_tdcf) · tests: <code>tests/test_vdd.py</code> (test_ch09_metrics).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("09");</script>
+</body>
+</html>

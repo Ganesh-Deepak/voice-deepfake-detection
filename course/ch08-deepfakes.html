@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 8 — How Voice Deepfakes Are Made</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>8 · How Voice Deepfakes Are Made</h1>
+<p class="lead">You cannot reason about what a detector should look for without knowing how the thing it detects is
+built. A voice deepfake is the output of a pipeline: text or source speech in, a representation predicted by an
+acoustic model, a waveform produced by a vocoder or decoded from codec tokens. Each stage approximates part of the
+physics of Chapter 7 and each approximation leaves a characteristic trace. This chapter walks through the families
+that appear in the ASVspoof datasets and in the wild, with the shapes of their intermediate representations, and
+derives the most important artifact, spectral imaging from upsampling, from first principles.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch07-speech.html">Ch&nbsp;07</a> &mdash; what generators approximate<br><a href="ch05-mel-mfcc.html">Ch&nbsp;05</a> &mdash; log-mel, the usual intermediate<br><a href="ch00-sampling.html">Ch&nbsp;00</a> &mdash; sampling and imaging<div class="sep"></div><span class="k">Leads to</span><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; datasets built from these systems<br><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; generalising to unseen generators<div class="sep"></div><span class="k">Why this chapter</span>"Unknown attacks" are the central problem of the field. Knowing the families tells you which traces are shared and which are system-specific.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0"><b>Text-to-speech</b> maps text to an intermediate acoustic representation (usually an 80-band
+log-mel spectrogram at 80–100 frames per second) with an acoustic model, then to a waveform with a <b>vocoder</b>;
+<b>voice conversion</b> does the same starting from another person's speech, keeping content and replacing speaker
+identity. Vocoders went from signal-processing models (STRAIGHT, WORLD, Griffin-Lim) to autoregressive networks
+(WaveNet, WaveRNN), then to parallel GAN vocoders (MelGAN, HiFi-GAN, BigVGAN) that upsample frames to samples with
+transposed convolutions. <b>Neural codec language models</b> (VALL-E and successors) instead predict discrete tokens
+of an audio codec such as EnCodec (8 codebooks at 75 Hz for 6 kbit/s) and need only a few seconds of a target voice.
+Upsampling by zero insertion creates spectral images at multiples of the lower sampling rate, which the learned
+filters must suppress, and imperfect suppression leaves periodic, tonal artifacts. Other traces include
+over-smoothed spectra, implausible phase, missing breath and noise floors, unnatural silences, and the shared
+fingerprint of a shared vocoder. Because new generators appear faster than datasets, detectors must learn traces
+that generalise across families, not the signature of one system.</p>
+</div>
+
+<h2>8.1 · The two attack tasks and the generic pipeline</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>task</th><th>input</th><th>what must be preserved</th><th>what must change</th></tr></thead>
+<tbody>
+<tr><td><b>TTS</b> (text-to-speech)</td><td>text, plus a speaker embedding or a reference clip</td><td>the words</td><td>everything else is generated: timing, pitch, voice</td></tr>
+<tr><td><b>VC</b> (voice conversion)</td><td>a source speaker's recording</td><td>the words and the prosody of the source</td><td>the speaker identity</td></tr>
+</tbody>
+</table>
+</div>
+
+<pre><code class="nohl">text ─► front end ─► acoustic model ─► acoustic features ─► vocoder ─► waveform
+         (phonemes,      (duration,       (B, 80, T_frames)    (upsample        (B, N)
+          tokens)         pitch, energy)   log-mel, 80-100 Hz   ×256 or ×300)   22.05-24 kHz,
+                                                                                 resampled to 16 kHz
+speech ─► content encoder ─► (+ target speaker embedding) ─► decoder ─► vocoder ─► waveform   (VC)</code></pre>
+
+<p>Two numbers set the shapes. The <b>frame rate</b> of the acoustic features (Tacotron 2 uses a 12.5 ms hop; HiFi-GAN's
+standard configuration a hop of 256 samples at 22,050 Hz, 86.13 frames per second) and the <b>upsampling factor</b> of the
+vocoder, which equals the hop in samples (256 for that HiFi-GAN configuration). A 4 s utterance is a
+<span class="shp">(<b data-axis="batch">B</b>, <b data-axis="headdim">M</b>, <b data-axis="time">T</b>)</span> = (1, 80, 345)
+log-mel, and the vocoder turns it into 345 × 256 = 88,320 samples.</p>
+
+<h2>8.2 · Families of acoustic models</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>family</th><th>examples</th><th>how it decides timing</th><th>typical traces</th></tr></thead>
+<tbody>
+<tr><td>Concatenative (unit selection)</td><td>A04/A16 in ASVspoof 2019, MaryTTS</td><td>chooses recorded units</td><td>joins: spectral and phase discontinuities at unit boundaries</td></tr>
+<tr><td>Statistical parametric (HMM, DNN)</td><td>A01–A03, A07–A09 (2019)</td><td>state durations</td><td>over-smoothed envelopes, flat F0, vocoder buzz</td></tr>
+<tr><td>Attention seq2seq</td><td>Tacotron 2 (A10, A11 use such a model)</td><td>learned attention, autoregressive</td><td>occasional skips and repeats; mel-domain smoothing</td></tr>
+<tr><td>Non-autoregressive with explicit duration</td><td>FastSpeech 2, FastPitch, Glow-TTS</td><td>duration predictor + length regulator</td><td>very regular rhythm and pauses</td></tr>
+<tr><td>End-to-end (VAE + flow + GAN)</td><td>VITS, YourTTS, XTTS (VITS-style decoder)</td><td>stochastic duration predictor</td><td>vocoder traces of the built-in HiFi-GAN-like decoder</td></tr>
+<tr><td>Diffusion / flow matching</td><td>Grad-TTS, DiffVC, F5-TTS, the DFADD subsets</td><td>varies</td><td>very natural spectra; residual sampling noise patterns</td></tr>
+<tr><td>Neural codec language models</td><td>VALL-E and successors</td><td>autoregressive token prediction</td><td>codec quantisation artifacts; prompt-dependent quality</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>The ASVspoof 2019 LA attacks, as a map of the field circa 2019</h3>
+
+<p>The 2019 logical-access database (built from VCTK) used 19 systems. A01–A06 appear in training and development; A07–A19
+in evaluation, of which A16 and A19 reuse the algorithms of A04 and A06, so eleven evaluation attacks are unseen.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>ID</th><th>type</th><th>acoustic model (summary)</th><th>waveform generator</th></tr></thead>
+<tbody>
+<tr><td>A01</td><td>TTS</td><td>HMM + autoregressive RNN, VAE speaker code</td><td>WaveNet</td></tr>
+<tr><td>A02</td><td>TTS</td><td>as A01</td><td>WORLD</td></tr>
+<tr><td>A03</td><td>TTS</td><td>feed-forward DNN</td><td>WORLD</td></tr>
+<tr><td>A04 / A16</td><td>TTS</td><td>CART unit selection</td><td>waveform concatenation</td></tr>
+<tr><td>A05</td><td>VC</td><td>VAE</td><td>WORLD</td></tr>
+<tr><td>A06 / A19</td><td>VC</td><td>GMM-UBM, LPC</td><td>spectral filtering + overlap-add</td></tr>
+<tr><td>A07</td><td>TTS</td><td>RNN</td><td>WORLD + GAN post-filter</td></tr>
+<tr><td>A08</td><td>TTS</td><td>HMM + AR RNN</td><td>neural source-filter</td></tr>
+<tr><td>A09</td><td>TTS</td><td>RNN</td><td>Vocaine</td></tr>
+<tr><td>A10</td><td>TTS</td><td>attention seq2seq (Tacotron-like), d-vector</td><td>WaveRNN</td></tr>
+<tr><td>A11</td><td>TTS</td><td>as A10</td><td>Griffin-Lim</td></tr>
+<tr><td>A12</td><td>TTS</td><td>RNN on F0 + linguistic features</td><td>WaveNet</td></tr>
+<tr><td>A13</td><td>VC (TTS source)</td><td>moment matching</td><td>waveform filtering</td></tr>
+<tr><td>A14</td><td>VC (TTS source)</td><td>ASR + RNN</td><td>STRAIGHT</td></tr>
+<tr><td>A15</td><td>VC (TTS source)</td><td>ASR + RNN</td><td>WaveNet</td></tr>
+<tr><td>A17</td><td>VC</td><td>VAE</td><td>waveform filtering</td></tr>
+<tr><td>A18</td><td>VC</td><td>linear (i-vector/PLDA)</td><td>MFCC vocoder</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Condensed from Table 1 of Wang et al. 2020 (ASVspoof 2019 database paper). "Waveform filtering" systems (A13, A17)
+modify the source waveform rather than synthesising a new one; the paper reports them among the hardest to detect.</p>
+
+<p>ASVspoof 5 (2024) moved to modern systems: its attack list includes GlowTTS, GradTTS, FastPitch, VITS, ToucanTTS,
+Tacotron 2, YourTTS and XTTS for TTS, StarGANv2-VC and DiffVC for VC, and adversarial attacks (Malafide, Malacopula) layered
+on top of some of them to defeat detectors and verification systems directly.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · pipelines">
+  <div class="qitem" data-answer="1">
+    <div class="qq">A HiFi-GAN vocoder with hop 256 at 22,050 Hz receives a (1, 80, 200) log-mel. How long is the output, in samples and seconds?</div>
+    <div class="opts"><div class="opt">16,000 samples; 1 s</div><div class="opt">51,200 samples; 2.32 s</div><div class="opt">200 samples</div><div class="opt">51,200 samples; 3.2 s</div></div>
+    <div class="expl"><b>Answer.</b> 200 frames × 256 samples = 51,200 samples; at 22,050 Hz that is 2.32 s. 3.2 s would be the duration at 16 kHz. A detector at 16 kHz receives it after resampling: 37,152 samples.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why do A16 and A19 not count as "unseen" attacks in the 2019 LA evaluation?</div>
+    <div class="opts"><div class="opt">They are replay attacks</div><div class="opt">They are bona fide</div><div class="opt">They were removed from the evaluation</div><div class="opt">They reuse the algorithms of A04 and A06, which appear in training</div></div>
+    <div class="expl"><b>Answer.</b> Same algorithm, different speakers and data, so a model has seen their kind of trace. That is why per-attack results for A16/A19 are usually much better than for genuinely new systems such as A17 or A18.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">In voice conversion, which property is the system supposed to KEEP from the input?</div>
+    <div class="opts"><div class="opt">Linguistic content and, usually, the source's prosody</div><div class="opt">The source speaker's identity</div><div class="opt">The source's vocoder</div><div class="opt">Nothing; VC generates from text</div></div>
+    <div class="expl"><b>Answer.</b> VC changes who is speaking, not what is said or (usually) how. That inheritance is double-edged for detection: natural prosody from the source helps the fake, but timing and pitch can mismatch the target voice's habits.</div>
+  </div>
+</div>
+
+<h2>8.3 · Vocoders, and the imaging artifact derived</h2>
+
+<p>The vocoder is the stage that produces the samples a detector sees, and different TTS systems often share a vocoder.
+Its generations:</p>
+
+<ul>
+<li><b>Signal-processing vocoders</b>: STRAIGHT and WORLD (F0 + spectral envelope + aperiodicity, Chapter 7), Griffin-Lim
+(iterative phase recovery from a magnitude STFT, Chapter 4). Audible buzz, phasiness, smoothed envelopes.</li>
+<li><b>Autoregressive neural vocoders</b>: WaveNet (dilated causal convolutions, one sample at a time, 256-way μ-law output, Chapter 0),
+WaveRNN. High quality, slow.</li>
+<li><b>Flow and diffusion vocoders</b>: WaveGlow, DiffWave, WaveGrad.</li>
+<li><b>GAN vocoders</b>: MelGAN, Parallel WaveGAN, HiFi-GAN, BigVGAN, and iSTFT-based decoders such as Vocos, which predict STFT
+frames and invert them (Chapter 4's consistency question applies). These dominate modern systems.</li>
+</ul>
+
+<p>A GAN vocoder must turn ~86 frames per second into 22,050 samples per second. It does so in stages (HiFi-GAN V1 uses
+upsampling rates 8, 8, 2, 2, product 256), each a <b>transposed convolution</b>, which is equivalent to inserting zeros
+between samples and then convolving. Zero insertion has a precise spectral consequence:</p>
+
+<div class="mathblock">
+u[n] = x[n/L] if L divides n, else 0&nbsp;&nbsp;⟹&nbsp;&nbsp; U(e<sup>jω</sup>) = X(e<sup>jωL</sup>)
+<span class="lbl">the old spectrum, compressed L times along the new frequency axis: L copies of it now fit in [0, 2π), the "images"</span>
+</div>
+
+<div class="example">
+<span class="t">Worked example: where the images land</span>
+<div class="step"><div class="i">1</div><div>A 1 kHz tone sampled at 8 kHz, upsampled by L = 2 with zero insertion to 16 kHz. The new spectrum has peaks at <b>1,000 Hz and 7,000 Hz</b> with equal magnitude (8,000 − 1,000: the image mirrored about the old sampling rate's Nyquist).</div></div>
+<div class="step"><div class="i">2</div><div>A 500 Hz tone at 4 kHz, upsampled by L = 4 to 16 kHz: peaks at <b>500, 3,500, 4,500 and 7,500 Hz</b>, images around every multiple of the old rate (4,000 ± 500, 8,000 − 500). Both cases are asserted in <code>test_ch08_imaging</code>.</div></div>
+<div class="step"><div class="i">3</div><div>The convolution after zero insertion is supposed to be a low-pass filter that removes the images. A classical resampler designs it (Chapter 0). A transposed convolution <i>learns</i> it, with a short kernel and no guarantee of good stop-band attenuation; residual images survive as tonal components at multiples of intermediate sampling rates, the "checkerboard" pattern of image generation in audio form.</div></div>
+</div>
+
+<p>Pons et al. (2021) analysed exactly this and identified tonal artifacts from transposed convolutions and filtering artifacts
+from interpolation-based upsamplers. Because many generators share a few vocoder architectures, such periodic traces are
+one of the more <b>transferable</b> cues: they depend on the vocoder, not on the acoustic model or the speaker. Work that
+resynthesises genuine speech with vocoders alone (for example Sun et al. 2023, below) finds that vocoder traces by themselves
+are enough to train useful detectors, which supports treating the vocoder as a primary source of evidence.</p>
+
+<h2>8.4 · Neural codec language models</h2>
+
+<p>A neural audio codec compresses audio into discrete tokens. EnCodec (Défossez et al. 2022), at 24 kHz, encodes 75
+frames per second (a total stride of 320 samples) and quantises each frame with <b>residual vector quantisation</b>: codebook 1
+quantises the frame embedding, codebook 2 quantises what codebook 1 got wrong, and so on, each with 1,024 entries (10 bits).
+Eight codebooks give 8 × 10 × 75 = 6,000 bit/s.</p>
+
+<pre><code class="nohl">waveform (B, 72000) at 24 kHz, 3 s
+  └─ codec encoder (strided convs, total stride 320) ─► (B, 225, D) embeddings, 75 Hz
+       └─ residual VQ, 8 codebooks × 1024 entries     ─► (B, 8, 225) integer tokens</code></pre>
+
+<p>VALL-E (Wang et al. 2023) trains a language model over these tokens: given phonemes and the tokens of a 3-second
+prompt from the target speaker, an autoregressive transformer predicts the first-codebook tokens and a non-autoregressive one
+fills in codebooks 2–8. The codec decoder turns the tokens into a waveform. The result clones a voice from seconds of audio,
+with the prompt's recording conditions. For detection this means two things: the codec's quantisation and decoder leave a
+family trace shared by every system built on that codec, and the same codecs are also used to compress genuine audio (ASVspoof 5
+includes EnCodec among its channel conditions), so "codec trace" must not be confused with "fake".</p>
+
+<h2>8.5 · A catalogue of traces</h2>
+
+<div class="tw">
+<table>
+<thead><tr><th>trace</th><th>source</th><th>where to look</th><th>which features see it</th></tr></thead>
+<tbody>
+<tr><td>spectral images, tonal peaks</td><td>learned upsampling</td><td>high band, periodic in frequency</td><td>linear-frequency spectra, raw-waveform CNNs, SSL front ends</td></tr>
+<tr><td>over-smoothed envelope</td><td>regression to the mean under L1/L2 mel losses</td><td>formant bandwidths, high-band texture</td><td>LFCC, CQCC, log spectra</td></tr>
+<tr><td>phase inconsistency</td><td>phase reconstructed, not modelled</td><td>group delay, frame-to-frame phase advance</td><td>phase features, raw waveform</td></tr>
+<tr><td>source regularity</td><td>idealised excitation</td><td>jitter, shimmer, breath noise</td><td>long windows, CQT low band</td></tr>
+<tr><td>prosody and rhythm</td><td>duration predictors, attention failures</td><td>pause lengths, speaking rate, F0 range</td><td>utterance-level models with long context</td></tr>
+<tr><td>silence and noise floor</td><td>no recording chain</td><td>leading/trailing silence, between-word floor</td><td>everything (and it is a shortcut, Ch 9)</td></tr>
+<tr><td>joins</td><td>concatenation, partial replacement</td><td>local discontinuities</td><td>frame-level models (partial spoof detection)</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box warn">
+<span class="t">Partially spoofed audio</span>
+<p style="margin-bottom:0">An attacker does not need to synthesise a whole utterance: replacing one word ("yes" for "no") in a genuine
+recording is enough. Datasets such as PartialSpoof (Zhang et al. 2021) label segments, and detectors then need frame-level
+scores, not only one utterance score. Backends that keep a time axis until the end (Conformer, Mamba, MHFA's attention maps)
+adapt to this more easily than those that pool early.</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · artifacts">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A signal at 11,025 Hz is upsampled by 2 with zero insertion (no filter) to 22,050 Hz. A 3 kHz component produces an image at:</div>
+    <div class="opts"><div class="opt">6 kHz</div><div class="opt">8,025 Hz above the original</div><div class="opt">8,025 Hz (11,025 − 3,000)</div><div class="opt">There is no image</div></div>
+    <div class="expl"><b>Answer: 8,025 Hz.</b> The image mirrors the component about the old Nyquist frequency (5,512.5 Hz): 11,025 − 3,000 = 8,025. Zero insertion never creates harmonics such as 6 kHz.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why are vocoder traces often more transferable across attacks than acoustic-model traces?</div>
+    <div class="opts"><div class="opt">Many different TTS and VC systems reuse the same few vocoder architectures, so the same output-stage traces appear in many attacks</div><div class="opt">Vocoders are always worse than acoustic models</div><div class="opt">Acoustic models leave no traces</div><div class="opt">Vocoders operate at 16 kHz</div></div>
+    <div class="expl"><b>Answer.</b> The output stage determines the sample-level structure, and architectures such as HiFi-GAN are reused widely. Acoustic models leave traces (prosody, smoothing), but those vary more between systems.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">EnCodec at 24 kHz with 4 codebooks: what bit rate, and how many tokens for 2 s?</div>
+    <div class="opts"><div class="opt">6 kbit/s; 600 tokens</div><div class="opt">1.5 kbit/s; 150 tokens</div><div class="opt">3 kbit/s; 150 tokens</div><div class="opt">3 kbit/s; 600 tokens (150 frames × 4 codebooks)</div></div>
+    <div class="expl"><b>Answer.</b> 4 × 10 bits × 75 frames/s = 3,000 bit/s. 2 s = 150 frames, each with 4 tokens = 600 tokens, shape (4, 150). 6 kbit/s is 8 codebooks; 150 tokens counts frames only.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>TTS/VC = acoustic model → (B, 80, T) log-mel (or codec tokens) → vocoder/decoder → (B, N). The vocoder upsampling factor equals the hop.</li>
+<li>Zero-insertion upsampling makes images at multiples of the old rate; learned filters remove them imperfectly: tonal, periodic traces.</li>
+<li>Codec LMs: residual VQ tokens, e.g. EnCodec 8 × 1024-entry codebooks at 75 Hz = 6 kbit/s; few-second voice cloning.</li>
+<li>Traces: images, smoothing, phase, source regularity, prosody, silence, joins. Shared vocoders make some traces transferable; codecs on real audio make others misleading.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">8.1</span><span class="ti">Upsampling three ways</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Upsample a 4 kHz-sampled speech-like signal (white noise low-passed below 1.8 kHz) by 4 using (a) zero insertion, (b) zero insertion
+followed by a random 16-tap filter (an untrained transposed convolution), (c) <code>resample_poly</code>. Plot the 16 kHz spectra and measure image
+suppression in dB between 2 and 8 kHz.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>(a) Images as strong as the baseband at 4 ± f and 8 − f kHz. (b) Images attenuated by whatever the random filter happens to do, typically
+a few to 10 dB, unevenly. (c) 60 dB or more. A trained vocoder learns something between (b) and (c); the residue is the artifact.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">8.2</span><span class="ti">Shapes through a vocoder</span><span class="lvl">essential</span></div>
+<div class="eb"><p>HiFi-GAN V1: input conv 80 → 512 channels, then four transposed-conv stages with rates 8, 8, 2, 2 halving the channels each time
+(512 → 256 → 128 → 64 → 32), then a conv to 1 channel and tanh. Write the shape after every stage for a (1, 80, 100) input.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>(1, 512, 100) → (1, 256, 800) → (1, 128, 6,400) → (1, 64, 12,800) → (1, 32, 25,600) → (1, 1, 25,600). Time grows by the
+product 256 while channels shrink; most compute is in the late, long, narrow stages. Each stage also has multi-receptive-field residual
+blocks that keep the shape.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">8.3</span><span class="ti">Predict, then measure: Griffin-Lim traces</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Take a real utterance, compute its magnitude STFT, and resynthesise it with 8, 32 and 128 Griffin-Lim iterations. Predict how LFCC-based
+and group-delay-based distances to the original change with iterations, then measure.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>LFCC distance is small for all three (magnitude is preserved by construction, up to consistency). Group-delay distance stays large and
+decreases slowly: phase is the part Griffin-Lim only approximates. That is the A11 attack's weakness in miniature.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">8.4</span><span class="ti">Threat model for a bank call centre</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>A call centre receives 8 kHz narrowband audio through a telephone codec. Which traces from §8.5 survive the channel, which do not, and
+what does that imply for training data?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Everything above 4 kHz is gone, so high-band images and texture are unavailable; codec compression masks fine phase and low-level noise;
+prosody, rhythm, formant dynamics and silence behaviour survive. Training data must be passed through matching codecs (ASVspoof 2021 LA did
+exactly this), or the model will rely on cues that do not exist at test time (Chapter 22).</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">8.5</span><span class="ti">Token budget of a cloned voice</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>A codec LM generates 10 s of speech with 8 EnCodec codebooks at 75 Hz, the first autoregressively and the rest in parallel per codebook.
+How many sequential forward passes does each part need, and how many tokens in total?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>750 frames: 750 sequential AR steps for codebook 1; 7 non-autoregressive passes (one per remaining codebook, VALL-E style). Total tokens
+8 × 750 = 6,000. Latency is dominated by the 750 AR steps.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>X. Wang et al., "ASVspoof 2019: a large-scale public database of synthesized, converted and replayed speech", <a href="https://arxiv.org/abs/1911.01601">arXiv:1911.01601</a> (attacks A01–A19).</li>
+<li>X. Wang et al., "ASVspoof 5: crowdsourced speech data, deepfakes, and adversarial attacks at scale", <a href="https://arxiv.org/abs/2408.08739">arXiv:2408.08739</a> (attacks A01–A32).</li>
+<li>A. van den Oord et al., "WaveNet", 2016 · J. Shen et al., "Natural TTS synthesis by conditioning WaveNet on mel spectrogram predictions" (Tacotron 2), ICASSP 2018.</li>
+<li>J. Kong, J. Kim and J. Bae, "HiFi-GAN: generative adversarial networks for efficient and high fidelity speech synthesis", NeurIPS 2020.</li>
+<li>J. Kim, J. Kong and J. Son, "Conditional variational autoencoder with adversarial learning for end-to-end text-to-speech" (VITS), ICML 2021.</li>
+<li>A. Défossez et al., "High fidelity neural audio compression" (EnCodec), 2022 · C. Wang et al., "Neural codec language models are zero-shot text to speech synthesizers" (VALL-E), 2023.</li>
+<li>J. Pons, S. Pascual, G. Cengarle and J. Serrà, "Upsampling artifacts in neural audio synthesis", ICASSP 2021.</li>
+<li>C. Sun, S. Jia, S. Hou and S. Lyu, "AI-synthesized voice detection using neural vocoder artifacts", CVPR Workshops 2023.</li>
+<li>L. Zhang et al., "An initial investigation for detecting partially spoofed audio" (PartialSpoof), Interspeech 2021.</li>
+<li>Reference code: tests: <code>tests/test_vdd.py</code> (test_ch08_imaging).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("08");</script>
+</body>
+</html>

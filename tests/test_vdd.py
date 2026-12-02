@@ -160,7 +160,25 @@ def test_ch07_lpc():
     a, E, ks = levinson(autocorr(y[1000:1400] * hamming(400), 12), 12)
     f = lpc_formants(a, 16000)
     assert close(f[0], 713, 15) and close(f[1], 1219, 15) and close(f[2], 2588, 20)
-    assert np.all(np.abs(ks) < 1)
+    assert np.all(np.abs(ks) < 1) and close(np.abs(ks).max(), 0.975, 1e-3)
+    r = autocorr(y[1000:1400] * hamming(400), 12)
+    assert close(10 * np.log10(r[0] / E), 33.66)
+    a18, _, _ = levinson(autocorr(y[1000:1400] * hamming(400), 18), 18)
+    roots = np.roots(a18); roots = roots[np.imag(roots) > 0]
+    f = np.angle(roots) * 16000 / (2 * np.pi); bw = -np.log(np.abs(roots)) * 16000 / np.pi
+    narrow = np.sort(f[bw < 400])
+    assert len(narrow) == 3 and close(narrow[2], 2608, 5)
+    assert np.any((abs(f - 2035) < 5) & (bw > 1500))          # the spurious wide root
+
+
+# ---------------------------------------------------------------- Ch 08
+def test_ch08_imaging():
+    f = np.fft.rfftfreq(1600, 1 / 16000)
+    u = np.zeros(1600); u[::2] = sample_sine(1000, 8000, 800)
+    S = np.abs(np.fft.rfft(u)); assert list(f[S > 0.5 * S.max()]) == [1000.0, 7000.0]
+    u = np.zeros(1600); u[::4] = sample_sine(500, 4000, 400)
+    S = np.abs(np.fft.rfft(u)); assert list(f[S > 0.5 * S.max()]) == [500.0, 3500.0, 4500.0, 7500.0]
+    assert 8 * 10 * 75 == 6000 and 200 * 256 == 51200
 
 
 # ---------------------------------------------------------------- Ch 09
@@ -176,6 +194,9 @@ def test_ch09_metrics():
     assert close(act_dcf(bb, ss_), 0.742, 1e-3) and close(min_dcf(bb, ss_), 0.178, 1e-3)
     C1, C2 = tdcf_constants(0.0, 0.0, 1.0)
     assert close(C1, 0.9405, 1e-12) and close(C2, 0.5, 1e-12)
+    C1, C2 = tdcf_constants(0.0242, 0.0242, 0.30)
+    assert close(C1, 0.9154, 1e-4) and close(C2, 0.15, 1e-12) and close(min_tdcf(bb, ss_, C1, C2), 0.290, 1e-3)
+    assert close(cllr(bb, ss_), 0.636, 1e-3) and close(act_dcf(d * bb - d * d / 2, d * ss_ - d * d / 2), 0.179, 1e-3)
 
 
 # ------------------------------------------------------------ Ch 10-12
