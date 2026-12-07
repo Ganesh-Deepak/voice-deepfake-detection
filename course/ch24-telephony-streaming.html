@@ -20,8 +20,16 @@ scores become a call-level decision with explicit state, and how to turn scores 
 
 <div class="mn orient"><span class="k">Builds on</span><a href="ch00-sampling.html">Ch&nbsp;00</a> &mdash; μ-law, sampling, levels<br><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; filters, convolution<br><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; LLRs, DCF, calibration<br><a href="ch20-ssm.html">Ch&nbsp;20</a> &mdash; recurrent state<br><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; RawBoost, codecs, shortcuts<div class="sep"></div><span class="k">Leads to</span><a href="ch25-frontends-peft-eval.html">Ch&nbsp;25</a> &mdash; how 2026 systems are evaluated at fixed thresholds<div class="sep"></div><span class="k">Why this chapter</span>Most real attacks arrive over a phone line. A detector that has only seen clean files is being tested on a different problem.</div>
 
+<div class="box history">
+<span class="t">Hand in hand again · no telephone or codec knowledge assumed</span>
+<p style="margin-bottom:0">This chapter brings in a whole new world: phone networks, codecs, loudness meters, live decisions. None of it is assumed. Read
+<b>"Start here"</b> first: it follows your voice through a real phone call, defines every word the chapter uses with an example, and does every calculation
+with small numbers. Each later section opens with an <b>"In plain words"</b> box. The dense summary just below is written for experts; skip it now and come
+back to it at the end, when every term in it will be familiar.</p>
+</div>
+
 <div class="box intuition">
-<span class="t">The whole chapter in six sentences</span>
+<span class="t">The whole chapter in six sentences (for later: skip it on a first read)</span>
 <p style="margin-bottom:0">Narrowband telephony keeps 300–3400 Hz at 8 kHz (G.711 μ-law and A-law at 64 kbit/s, AMR-NB at 12.2, G.729 at 8,
 GSM-FR at 13) and wideband keeps 50–7000 Hz at 16 kHz (AMR-WB, EVS-WB), so the 4–8 kHz evidence of Chapters 6 and 8 is simply absent
 on most calls, and low-bit-rate codecs replace the waveform with a parametric model of it. Before scoring, remove what differs between
@@ -43,7 +51,166 @@ frequencies (<a href="ch02-filters.html">Ch 2</a>, "Start here"), and what a spe
 those sections makes everything below concrete.</p>
 </div>
 
+<h2>Start here · what happens to your voice on a phone call</h2>
+
+<p>Imagine you phone your bank. Between your mouth and the bank's computer, your voice goes on a journey with six stops. Each stop changes the sound, and
+a deepfake detector at the bank only ever hears what survives the journey. We will walk through it stop by stop.</p>
+
+<h3>Stop 1 · Your phone turns your voice into numbers</h3>
+<p>Your phone's microphone turns the air-pressure wiggle of your voice into a list of numbers, exactly as in Chapter 0: it <b>samples</b> (measures) the
+wiggle thousands of times a second and rounds each measurement. On a traditional phone call it takes <b>8,000 samples per second (8 kHz)</b>. Chapter 0's
+speed limit says a list sampled 8,000 times a second can only hold frequencies up to half of that, <b>4,000 Hz</b>. Your voice contains sound up to
+10,000 Hz and beyond; everything above 4 kHz is cut off before sampling.</p>
+
+<div class="example">
+<span class="t">Example: why "f" and "s" get confused on the phone</span>
+<p style="margin-bottom:0">The difference between "f" and "s" lives mostly above 4 kHz ("s" is a bright hiss centred around 5–8 kHz). A traditional phone call
+throws that region away, so the two sound alike, which is why people spell over the phone as "S as in Sam, F as in Frank". If people can lose that detail, so can a
+detector: any fake-voice clue that lived above 4 kHz is simply gone.</p>
+</div>
+
+<p>This is what <b>telephony</b> means: the technology of phone calls, from the handset through the network to the far end. Two kinds of call exist today:</p>
+<ul>
+<li><b>Narrowband</b> ("NB"): the classic phone sound. 8,000 samples per second, and in practice only <b>300–3,400 Hz</b> is kept (the old analogue phone lines
+were built for that range). Most landlines, many mobile calls, most calls that cross between networks.</li>
+<li><b>Wideband</b> ("WB", marketed as "HD Voice"): 16,000 samples per second, keeping <b>50–7,000 Hz</b>. Clearer, used between modern mobiles and on many
+internet calling apps.</li>
+</ul>
+
+<h3>Stop 2 · A codec squeezes the numbers</h3>
+<p>Sending every sample is expensive. Count the cost first. The <b>bit rate</b> is how many bits (0s and 1s) per second a sound stream needs, written in
+<b>kbit/s</b> (thousands of bits per second).</p>
+
+<div class="example">
+<span class="t">Worked by hand: what does one second of voice cost?</span>
+<div class="step"><div class="i">1</div><div>Studio-style speech: 16,000 samples per second × 16 bits each = 256,000 bits per second = <b>256 kbit/s</b>.</div></div>
+<div class="step"><div class="i">2</div><div>A phone network carries millions of calls at once. If each needs 256 kbit/s, that is a lot of cable. So every phone call is squeezed before sending.</div></div>
+</div>
+
+<p>The squeezer is called a <b>codec</b>, short for <b>co</b>der–<b>dec</b>oder: a pair of programs, one at your phone that <b>encodes</b> (squeezes) the
+numbers into fewer bits, and one at the other end that <b>decodes</b> (rebuilds) a sound from those bits. You use codecs every day: MP3 and AAC for music, Opus inside
+WhatsApp and Zoom calls, JPEG is the same idea for photos. The crucial fact: <b>the decoded sound is not the original</b>. It is a rebuilt version that should
+sound similar to a human, and what it gets wrong depends on the codec.</p>
+
+<p>Codecs come in three families, and the difference matters for detection:</p>
+<ol>
+<li><b>Waveform codecs</b> copy the wiggle itself, with coarser rounding. <b>G.711</b>, the original digital phone codec (1972, still everywhere), stores each of the
+8,000 samples per second with only 8 bits, using the clever uneven rounding of Chapter 0 (μ-law in North America and Japan, <b>A-law</b> in Europe and most of the
+rest of the world): 8,000 × 8 = <b>64 kbit/s</b>. The rebuilt wiggle is very close to the original wiggle.<br><i>Analogy:</i> photocopying a page on a cheaper
+copier. Every letter is still there, slightly fuzzier.</li>
+<li><b>Model-based (parametric) codecs</b> do not send the wiggle at all. They send a <i>description of how to make it</i>: the pitch of the voice, the
+shape of the throat and mouth at that moment (the LPC filter of Chapter 7), and an index into a list of standard "buzz patterns" (a <b>codebook</b>). The
+receiving phone runs a little voice-synthesiser that turns the description back into sound. This family is called <b>CELP</b> (code-excited linear prediction).
+<b>AMR</b> (mobile phones, 4.75–12.2 kbit/s), <b>G.729</b> (internet phone systems, 8 kbit/s), <b>GSM-FR</b> (early mobiles, 13 kbit/s) and <b>EVS</b> (4G/5G calls)
+belong here.<br><i>Analogy:</i> instead of sending a recording of a piano piece, you send the sheet music and say "grand piano"; the receiver plays it again.
+It sounds right, but it is a new performance.</li>
+<li><b>Perceptual codecs</b> (MP3, AAC, Opus) analyse the sound into frequencies and throw away what the ear is least likely to notice.<br><i>Analogy:</i> a
+photo saved as a small JPEG: fine at a glance, blocky if you zoom in.</li>
+</ol>
+
+<div class="example">
+<span class="t">Worked by hand: one minute of talking through each codec</span>
+<div class="step"><div class="i">1</div><div>Bits per minute = bit rate × 60; bytes = bits ÷ 8. Uncompressed 16 kHz speech: 256 kbit/s × 60 ÷ 8 = <b>1,920 KB</b> (about 1.9 MB).</div></div>
+<div class="step"><div class="i">2</div><div>G.711 (64 kbit/s): 64 × 60 ÷ 8 = <b>480 KB</b>. A quarter of the original, by dropping to 8 kHz and 8-bit samples.</div></div>
+<div class="step"><div class="i">3</div><div>AMR-NB at 12.2 kbit/s: 12.2 × 60 ÷ 8 = <b>91.5 KB</b>, about 21× smaller than the original. G.729 at 8 kbit/s: <b>60 KB</b>, 32× smaller.</div></div>
+<div class="step"><div class="i">4</div><div>No rounding trick can shrink speech 32×. Only a model-based codec, which sends descriptions instead of samples, can. That is why most mobile and internet calls re-synthesise your voice rather than copying it.</div></div>
+</div>
+
+<div class="box gotcha">
+<span class="t">Why this is a headache for deepfake detection</span>
+<p style="margin-bottom:0">A model-based codec turns <i>every</i> call, including a perfectly genuine one, into speech made by a small synthesiser. A detector
+trained only on clean studio recordings has learned "synthesised-sounding = fake", so it can start flagging real callers. At the same time the codec smooths
+away the subtle flaws of a real fake. The detector's job gets harder from both sides.</p>
+</div>
+
+<h3>Stop 3 · Packets travel over the network</h3>
+<p>Modern calls travel over the internet or over a phone company's internet-like network. This is called <b>VoIP</b> (voice over internet protocol). The coded
+sound is cut into small pieces, usually one every <b>20 milliseconds</b>, and each piece is put in an envelope called a <b>packet</b> and sent separately.</p>
+
+<div class="example">
+<span class="t">Worked by hand: what is inside one packet?</span>
+<div class="step"><div class="i">1</div><div>20 ms at 8,000 samples per second = 0.020 × 8,000 = <b>160 samples</b>.</div></div>
+<div class="step"><div class="i">2</div><div>With G.711 (8 bits each): 160 × 8 = 1,280 bits = <b>160 bytes</b> of sound per packet.</div></div>
+<div class="step"><div class="i">3</div><div>With AMR-NB 12.2: 12,200 bits/s × 0.020 s = <b>244 bits</b> (about 31 bytes) for the same 20 ms, about 1.5 bits per sample.</div></div>
+<div class="step"><div class="i">4</div><div>50 packets per second, each a separate trip across the network.</div></div>
+</div>
+
+<p>Three things can go wrong on the way, and each changes the sound:</p>
+<ul>
+<li><b>Packet loss</b>: some packets never arrive (a congested Wi-Fi network might lose 1–5%). The receiver must fill the 20 ms hole. This filling-in is
+called <b>packet loss concealment (PLC)</b>: typically repeat or stretch the previous piece, fading it out. <i>Example:</i> the robotic stutter on a bad call is PLC at work.</li>
+<li><b>Jitter</b>: packets arrive unevenly spaced (some take 30 ms, some 90 ms). The receiver holds them briefly in a <b>jitter buffer</b>, a waiting room that
+lines them up again, and sometimes slightly speeds up or slows down the audio to keep up.</li>
+<li><b>Silence handling</b>: to save bandwidth, phones often send nothing while you are silent (<b>DTX</b>, discontinuous transmission), and the receiver
+plays gentle artificial background hiss (<b>comfort noise</b>) so the line does not sound dead. <i>Example:</i> the pauses in a recorded call may be made-up
+noise, not the caller's real room.</li>
+</ul>
+
+<h3>Stop 4 · Networks may re-squeeze the call</h3>
+<p>When a call crosses from one network to another (a mobile using AMR calls an office using G.711), a gateway decodes it and encodes it again in the other
+codec. This is called <b>transcoding</b>. Each round of decoding and re-encoding adds its own damage, like photocopying a photocopy.</p>
+
+<h3>Stop 5 · The bank's front door, and a copy for the detector</h3>
+<p>A bank's phone lines usually end at a <b>contact centre</b> (call centre): the system that answers, queues and routes calls to agents. At the edge of the
+bank's network sits a <b>session border controller (SBC)</b>, a specialised router that every call passes through, like a building's reception desk. A deepfake
+detector rarely sits in the call path itself. Instead the SBC or a call-recording system sends it a <b>copy</b> of the audio while the call goes on as normal;
+this is called a <b>media fork</b> (a standard way to do it is called SIPREC). The detector therefore hears exactly what the agent hears: decoded, possibly
+transcoded, with concealed packet losses and comfort noise.</p>
+
+<h3>Stop 6 · The detector must decide while you are still talking</h3>
+<p>A recorded file can be judged after it is complete. A live call cannot wait: the bank wants a verdict within seconds, before the caller asks for a transfer.
+So the detector listens in overlapping chunks, scores each one, and keeps a running verdict (§24.4). And it does not have to say only "real" or "fake": it can
+say <b>"not sure, check another way"</b> (§24.5).</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>word</th><th>plain meaning</th><th>example</th></tr></thead>
+<tbody>
+<tr><td>telephony</td><td>the technology of phone calls, end to end</td><td>a mobile call to a bank's call centre</td></tr>
+<tr><td>narrowband / wideband</td><td>classic phone sound (8 kHz sampling, 300–3,400 Hz) / "HD voice" (16 kHz, 50–7,000 Hz)</td><td>a landline call / a modern mobile-to-mobile call</td></tr>
+<tr><td>codec</td><td>coder + decoder: squeezes sound into fewer bits and rebuilds an approximation</td><td>G.711, AMR, Opus, MP3</td></tr>
+<tr><td>bit rate</td><td>bits per second the coded stream needs</td><td>G.711 64 kbit/s, AMR-NB 12.2 kbit/s</td></tr>
+<tr><td>waveform / model-based / perceptual codec</td><td>copies the wiggle / sends a recipe for re-synthesising it / drops what ears miss</td><td>G.711 / AMR, G.729, EVS / MP3, Opus</td></tr>
+<tr><td>CELP</td><td>the model-based method: pitch + throat filter (LPC) + codebook pattern</td><td>AMR, G.729, EVS</td></tr>
+<tr><td>neural codec</td><td>a codec whose encoder and decoder are neural networks</td><td>EnCodec, also used inside some voice generators</td></tr>
+<tr><td>VoIP, packet</td><td>calls sent over internet-style networks, in small envelopes</td><td>one packet = 20 ms of sound</td></tr>
+<tr><td>packet loss, PLC</td><td>envelopes that never arrive; filling the gap</td><td>the robotic stutter on a bad call</td></tr>
+<tr><td>jitter, jitter buffer</td><td>uneven arrival times; the waiting room that fixes them</td><td>packets taking 30 ms, then 90 ms</td></tr>
+<tr><td>DTX, comfort noise</td><td>sending nothing in silence; fake background hiss played instead</td><td>the "line still open" hiss</td></tr>
+<tr><td>transcoding</td><td>decode in one codec, re-encode in another at a network border</td><td>AMR (mobile) → G.711 (office)</td></tr>
+<tr><td>contact centre, SBC, media fork</td><td>call centre; its network front door; a copy of the call audio sent to another system</td><td>the bank's detector gets a media fork from the SBC</td></tr>
+<tr><td>shortcut</td><td>a clue that separates real from fake in the training data but has nothing to do with voices (§24.2)</td><td>"all fakes are louder"</td></tr>
+<tr><td>LUFS</td><td>a loudness unit that matches what ears hear (§24.2)</td><td>European TV programmes are normalised to −23 LUFS</td></tr>
+<tr><td>reverberation, RT60</td><td>sound bouncing around a room; how long it takes to die away by 60 dB (§24.3)</td><td>a tiled bathroom rings much longer than a carpeted bedroom</td></tr>
+<tr><td>window, hop</td><td>a chunk of audio scored at once; how far the next chunk starts (§24.4)</td><td>4 s chunks starting every 2 s</td></tr>
+<tr><td>latency</td><td>delay from the start of speech to a decision (§24.4)</td><td>8 s after the caller starts talking</td></tr>
+<tr><td>LLR</td><td>log-likelihood ratio: a score where positive means "evidence for real", negative "evidence for fake" (§24.4)</td><td>+2 means the audio is about 7× more likely if the caller is real</td></tr>
+<tr><td>abstain, step-up</td><td>refuse to decide; check identity another way (§24.5)</td><td>text a one-time code to the customer's phone</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box intuition">
+<span class="t">Check yourself before going on</span>
+<ol>
+<li>A codec at 16 kbit/s: how many bits does it spend on one 20 ms packet?</li>
+<li>Why can G.711 not keep a 5 kHz whistle, however good its rounding is?</li>
+<li>Which family of codec rebuilds your voice with a small synthesiser, and why does that confuse a fake-voice detector?</li>
+<li>Name two things on a call that are not the caller's real voice or room, but that a detector will hear.</li>
+</ol>
+<details class="reveal"><summary>Answers</summary><div>
+<p>(1) 16,000 × 0.020 = 320 bits (40 bytes). (2) It samples at 8 kHz, so the highest frequency it can hold is 4 kHz (Chapter 0's speed limit); 5 kHz is removed before
+sampling. (3) Model-based (CELP) codecs: every genuine call becomes synthesiser output, which can look "fake" to a detector trained on studio audio, while real fakes lose
+their own subtle flaws. (4) Any two of: comfort noise in pauses, packet loss concealment, jitter-buffer speed changes, transcoding damage.</p>
+</div></details>
+</div>
+
 <h2>24.1 · What the phone network does to a voice</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">"Start here" told the story; this section gives the exact facts. The table lists the codecs a contact centre actually receives, with their sampling rate, the band of frequencies they keep, and their bit rate. Then a worked example measures, in decibels, how much of each frequency survives the narrowband filter. Reminder: −6 dB means half the amplitude, −20 dB a tenth, −80 dB a ten-thousandth (Chapter 0).</p>
+</div>
+
 
 <p>A call reaches a detector through a chain: the caller's device, a speech codec, packet transport (RTP) with jitter buffers and
 packet-loss concealment, possibly transcoding at network borders, and a media fork from a session border controller (SBC) or a recording
@@ -82,6 +249,16 @@ description.</p>
 </div>
 
 <h3>A-law, μ-law's European sibling</h3>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p>Chapter 0 showed μ-law: instead of evenly spaced rounding levels, it uses <b>many fine levels for quiet sounds and few coarse levels for loud ones</b>,
+because our ears notice small errors in quiet sounds but not in loud ones. A-law is the same idea with a slightly different curve, used on phone networks in Europe
+and most of the world outside North America and Japan.</p>
+<p style="margin-bottom:0"><i>Example (our encoder, <code>a_law_encode</code>):</i> the 8-bit codes for the values 0, 0.01, 0.1, 0.5 and 1.0 are 128, 148, 201, 239 and 255. A barely
+audible 0.01 is already 20 codes above silence, while everything between half and full volume shares just 16 codes. Quiet detail is kept; loud detail is
+rounded coarsely.</p>
+</div>
+
 <div class="mathblock">
 F(x) = sign(x) · A|x| / (1 + ln A) for |x| &lt; 1/A,&nbsp;&nbsp; sign(x) · (1 + ln(A|x|)) / (1 + ln A) otherwise,&nbsp;&nbsp; A = 87.6
 <span class="lbl">linear near zero, logarithmic above 1/A (vdd/dsp.py: a_law_encode, a_law_decode)</span>
@@ -109,18 +286,53 @@ other sees a slightly different low-level noise floor, one more reason to augmen
 </div>
 
 <h2>24.2 · Preprocessing that removes shortcuts, not evidence</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p>A <b>shortcut</b> is a clue that happens to separate real from fake in the training data but has nothing to do with whether a voice is synthetic. Models
+love shortcuts because they are easy.</p>
+<p><i>Example:</i> suppose all fake training clips come from a voice generator whose output is always at the same comfortable loudness with no background hum,
+and all real clips come from laptop microphones with a faint low hum and varying volume. A model can reach high accuracy by learning "hum or odd volume → real".
+Then a fraudster plays a fake through a laptop speaker into a phone: it now has hum, and the model calls it real.</p>
+<p style="margin-bottom:0">The cure is to <b>remove such differences from every clip, real and fake alike, before the model sees it</b>: delete the hum and the DC
+offset (next subsection), set every clip to the same loudness (the one after), and trim silences. What remains should differ only in the voice.</p>
+</div>
+
 
 <p>Chapter 9 showed one shortcut (silence). Two more are just as cheap to learn: <b>sub-audible content</b> (DC offsets and rumble below
 20 Hz differ between microphones and are absent from many generators' outputs) and <b>absolute loudness</b> (TTS output is often normalised to a
 studio level; phone recordings are not). Both can be removed before the model sees the audio.</p>
 
 <h3>A 20 Hz zero-phase high-pass</h3>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p>Three terms. A <b>DC offset</b> is when the whole waveform is shifted up or down by a constant, for example every sample reads 0.01 too high because of
+the microphone's electronics: it carries no sound at all. <b>Rumble</b> is very low-frequency noise below what we hear (traffic vibration, a hand moving the
+phone). A <b>high-pass filter</b> lets high frequencies pass and blocks low ones (Chapter 2); here everything well above 20 Hz passes and the constant and the
+rumble are removed.</p>
+<p style="margin-bottom:0"><b>Zero-phase</b> means the filter is run once forwards and once backwards over the clip, so whatever small time shift the first pass
+introduces is undone by the second: no part of the sound is delayed relative to another. <i>Example:</i> speech plus a 0.01 offset goes in; speech comes out
+with the offset gone. A 100 Hz voice component loses only 0.01 dB (unmeasurably little); a 5 Hz rumble loses 48 dB (shrinks about 250-fold).</p>
+</div>
+
 <p>A 2nd-order Butterworth high-pass at 20 Hz, run forward and backward (<code>scipy.signal.sosfiltfilt</code>), has no phase distortion and doubled
 attenuation: −48.2 dB at 5 Hz, −24.6 dB at 10 Hz, −6.02 dB at 20 Hz, −0.22 dB at 50 Hz and −0.01 dB at 100 Hz. Speech, whose lowest fundamental is
 around 70–80 Hz, is untouched; DC and rumble are gone. Zero phase matters because a one-way IIR filter would shift low-frequency components in time
 differently from high ones, a small, systematic phase change that itself could become a cue.</p>
 
 <h3>Loudness, measured the way broadcasters do</h3>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p>Why not just scale every clip so its loudest sample hits the same level? Because a single click would set the level for the whole clip. And why not
+the plain average power? Because our ears are much less sensitive to deep bass than to the middle of the speech range, so two clips with equal power can sound
+very different in loudness.</p>
+<p>Broadcasters solved this so that TV adverts would stop blasting louder than programmes. Their meter (the standard ITU-R BS.1770) works in <b>LUFS</b>,
+"loudness units relative to full scale": 0 is the loudest a file can be, and everyday speech recordings sit somewhere between about −35 and −15. Three steps:
+weight the frequencies the way ears do ("K-weighting"), measure power in 400 ms blocks, and ignore blocks that are near-silent ("gating") so pauses do not drag
+the number down.</p>
+<p style="margin-bottom:0"><i>Example:</i> the same sentence recorded once whispering-close to a phone (−18 LUFS) and once from across a room (−34 LUFS) is turned
+up or down to −23 LUFS. After that, loudness tells the model nothing, which is exactly the point.</p>
+</div>
+
 <p>Peak normalisation is fooled by a single click, and RMS overweights low frequencies, which the ear hears weakly. ITU-R BS.1770 defines
 <b>integrated loudness</b> in LUFS:</p>
 <ol>
@@ -151,6 +363,17 @@ model's scores with the caution of Chapter 25.)</p>
 </div>
 
 <h2>24.3 · Reverberation, overlap and neural codecs</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p><b>Reverberation</b> is sound bouncing off walls, floor and ceiling and reaching the microphone many times, slightly later each time, so every syllable
+leaves a fading tail. Clap in a tiled bathroom and in a carpeted bedroom: the bathroom "rings". The usual measure is <b>RT60</b>, the time the tail takes to fall by
+60 dB (to a thousandth of its amplitude). Roughly: a small furnished room around 0.3–0.5 s, a tiled bathroom around a second or more, a large church several
+seconds. A speakerphone call from a kitchen is a reverberant recording.</p>
+<p><b>Overlap</b> means two or more people speaking at the same time (a TV in the background, a child talking over the caller).</p>
+<p style="margin-bottom:0">A <b>neural codec</b> is a codec whose encoder and decoder are neural networks (for example EnCodec). Some voice generators produce speech
+through such a decoder, so genuine speech sent through a neural codec picks up the very traces that those fakes carry.</p>
+</div>
+
 
 <p>Speech DF Arena's sensitivity study added MUSAN music, noise and babble and simulated room impulse responses to the ASVspoof 2024 data.
 Reverberation degraded every system, by about 50% relative; the EERs of XLSR+SLS and TCM rose from 18.76% and 18.85% to 27.02% and 27.78%, and
@@ -186,6 +409,20 @@ passed through the same codecs.</p>
 </div>
 
 <h2>24.4 · From window scores to a call decision</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p>Three ideas. First, the detector (a model built on a speech encoder such as XLS-R, Part III) always scores a fixed-length chunk called a <b>window</b>,
+here 4 seconds. A live call is covered by overlapping windows: a new one starts every 2 seconds (the <b>hop</b>). <i>Example:</i> a 10 s stretch of speech gets
+windows covering 0–4, 2–6, 4–8 and 6–10 s.</p>
+<p>Second, <b>latency</b> is how long after the caller starts speaking a decision is available. The first verdict cannot come before the first 4 s of audio has
+arrived, however fast the computer is. <b>RTF</b> (real-time factor) is computing time divided by audio duration: 0.06 s of computing for a 4 s window is
+RTF 0.015, comfortably real-time; RTF above 1 means falling behind the call.</p>
+<p style="margin-bottom:0">Third, each window's score is turned into an <b>LLR</b>, a log-likelihood ratio (Chapters 9 and 22). Read it as a signed weight of
+evidence: <b>positive favours a real caller, negative a fake, 0 is "no idea"</b>. Its size has a meaning: an LLR of +2 says this audio is e² ≈ 7.4 times more
+likely to come from a real caller than from a fake. If real and fake callers were equally common beforehand, that is a probability of 88% real. Because LLRs from
+independent evidence simply add up, they are the natural thing to accumulate over a call.</p>
+</div>
+
 
 <p>An SSL detector scores a fixed window. A call is scored as a sequence of windows; the standard choice is 4 s windows every 2 s, with the last window
 aligned to the end of the audio (<code>window_starts</code>: a 10 s clip gives windows at 0, 2, 4 and 6 s). Two quantities fix the user experience:</p>
@@ -223,13 +460,47 @@ test errs on about 0.3% of fake calls; with correlation 0.8 on about 3%, ten tim
 discount each new LLR (multiply by 1 − ρ), use non-overlapping windows for the test, or calibrate the thresholds on whole calls rather than trusting
 Wald's formula.</p>
 
+<div class="example">
+<span class="t">Worked example: a call that switches to a fake voice</span>
+<p>Two ways of combining window scores, each with one number of memory (the "state") that is updated after every window.</p>
+<div class="step"><div class="i">1</div><div>Window LLRs, one every 2 s: +3, +2.5, then (a cloned voice takes over) −4, −4.5, −5.</div></div>
+<div class="step"><div class="i">2</div><div><b>EWMA</b> (exponentially weighted moving average, a running average that trusts recent windows more) with a = 0.3: start at the first value, then new = 0.7 × old + 0.3 × latest. Running values: 3, 2.85, 0.795, −0.794, −2.055.</div></div>
+<div class="step"><div class="i">3</div><div>The running average turns negative at the fourth window, two windows after the switch, and keeps falling. That lag is the price of smoothing: one odd window cannot flip the verdict, but a real change takes a couple of windows to show.</div></div>
+</div>
+
+<div class="example">
+<span class="t">Worked example: the sequential test on a fake call</span>
+<div class="step"><div class="i">1</div><div><b>Sequential probability ratio test (SPRT)</b>, in plain words: keep adding up the evidence, and stop as soon as it is strong enough either way, like a doctor who orders more tests only while the diagnosis is unclear. With a 1% error target in each direction the stopping lines are −4.6 ("fake") and +4.6 ("real").</div></div>
+<div class="step"><div class="i">2</div><div>Window LLRs −2.1, −1.8, −1.3. Running sum: −2.1 (keep listening), −3.9 (keep listening), −5.2: below −4.6, <b>decide "fake"</b> after the third window.</div></div>
+<div class="step"><div class="i">3</div><div>When is that? Three windows of 4 s with a 2 s hop end at 4 + 2 + 2 = 8 s, plus 0.06 s of computing: a verdict 8.06 s into the call.</div></div>
+<div class="step"><div class="i">4</div><div>The catch: overlapping windows share half their audio, so their LLRs are not independent pieces of evidence. Adding them is like asking the same witness the same question three times and counting three testimonies. The test then stops too early and errs more often than the 1% it promises, about ten times more in our simulation when neighbouring windows are strongly correlated.</div></div>
+</div>
+
 <h3>State and causality in the model itself</h3>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">A <b>causal</b> model uses only the past: it can produce an output for this moment before the future has arrived, like a live subtitler. A <b>bidirectional</b> model looks both backwards and forwards within a window, like someone who reads the whole sentence before translating it; it must wait for the window to end. <i>Example:</i> a causal Mamba layer can update its verdict every 20 ms frame, carrying a fixed-size memory of everything so far; the transformer inside XLS-R needs the whole 4 s window first.</p>
+</div>
+
 <p>A causal Mamba layer can process a call one frame at a time with a fixed (D, N) state (<code>mamba_stream_step</code> reproduces the offline scan exactly,
 step by step; with d<sub>inner</sub> = 288 and N = 16 in float32 the state is 288 × 16 × 4 = 18,432 bytes per layer, whatever the call length). Bidirectional mixers (Hydra, attention, XLS-R's own transformer) need the whole window, so streaming systems built
 on them are windowed, not truly incremental: the latency floor is the window length. A genuinely streaming SSL front end would need causal attention or a
 recurrent encoder, and none of the encoders in this course is pre-trained that way.</p>
 
 <h2>24.5 · Decisions: block, abstain, pass</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p>Think of a traffic light. <b>Red</b>: the evidence says fake, block the request or alert a fraud team. <b>Green</b>: the evidence says real, carry on.
+<b>Amber</b>: the evidence is not strong enough either way, so <b>abstain</b>, meaning the detector declines to decide, and the bank checks identity another way
+("step-up authentication": a one-time code texted to the registered phone, a security question, a transfer to a trained agent).</p>
+<p style="margin-bottom:0"><i>Example:</i> with the thresholds of the worked example below (−2.53 and +2.63), a caller whose running LLR is +0.8 (about 69% real if
+real and fake callers were equally likely) lands in amber and gets a one-time code. A caller at +5 passes; one at −6 is blocked. Widening the amber band makes
+red and green mistakes rarer, at the cost of sending more callers through the extra check.</p>
+<p style="margin-bottom:0">Two terms in the example below. <b>d′ = 3</b> describes an imaginary detector of middling quality: the typical scores of real and fake
+callers sit 3 standard deviations apart (Chapter 9). Its <b>EER</b>, equal error rate, is the error rate at the single threshold where the share of real callers
+wrongly blocked equals the share of fakes wrongly passed: 6.7% for this detector.</p>
+</div>
+
 
 <p>The model estimates evidence; the business chooses actions. Two thresholds on the calibrated LLR give three zones: below t<sub>low</sub> block or alert,
 above t<sub>high</sub> pass, in between <b>abstain</b> and escalate (a one-time code, a knowledge question, a human agent). Choose t<sub>low</sub> so that at most a
@@ -269,6 +540,20 @@ fraction F of genuine callers are blocked, and t<sub>high</sub> so that at most 
 </ul>
 
 <h2>Exercises</h2>
+<p>Start with the guided exercise; it uses only the "Start here" section.</p>
+
+<div class="exercise">
+<div class="eh"><span class="n">24.0</span><span class="ti">Guided: follow two seconds of your voice through a mobile call</span><span class="lvl">guided</span></div>
+<div class="eb"><p>You say a 2-second sentence into a mobile phone using narrowband AMR at 12.2 kbit/s. The call crosses to the bank's G.711 network, and 1 packet in 50 is lost.
+How many samples, packets and bits are involved at each stage, how much audio is lost, and which frequencies of your voice can the bank's detector still hear?</p>
+<details class="reveal"><summary>Hint 1 · samples</summary><div><p>Narrowband samples 8,000 times a second: 2 × 8,000 = <b>16,000 samples</b>, holding only 300–3,400 Hz.</p></div></details>
+<details class="reveal"><summary>Hint 2 · packets and bits on the mobile side</summary><div><p>One packet per 20 ms: 2 s / 0.02 s = <b>100 packets</b>. AMR at 12.2 kbit/s: 244 bits per packet, 24,400 bits (about 3 KB) in total.</p></div></details>
+<details class="reveal"><summary>Hint 3 · transcoding and loss</summary><div><p>At the border the AMR stream is decoded (re-synthesised) and re-encoded as G.711: 64 kbit/s × 2 s = 128,000 bits, more than 5× the bits, but no
+detail comes back that AMR already discarded. 1 in 50 packets lost: 2 packets = <b>40 ms</b> of audio filled in by concealment.</p></div></details>
+<details class="reveal"><summary>Hint 4 · what the detector hears</summary><div><p>Only 300–3,400 Hz, re-synthesised by AMR, rounded by G.711, with 40 ms of concealed audio. Any fake-voice clue above 3.4 kHz, or in the fine waveform
+detail that CELP does not copy, is gone. This is why a detector for phone calls must be trained on audio sent through these same codecs, both real and fake.</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">24.1</span><span class="ti">Build a telephony degradation chain with real codecs</span><span class="lvl">implementation</span></div>
