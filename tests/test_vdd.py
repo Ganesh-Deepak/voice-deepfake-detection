@@ -409,6 +409,129 @@ def test_ch23_capstone():
     assert xlsr_conformer_backend_params(tcm=True) == 2382628
 
 
+# ------------------------------------------------------------ Part VI (Ch 24-27)
+def test_ch24_telephony_preprocessing():
+    from scipy.signal import sosfreqz, butter
+    x0 = sample_sine(997, 48000, 48000)
+    got = []
+    for lvl in (0, -20, -40):
+        x = x0 * 10 ** (lvl / 20) * 0.999
+        got.append(round(sqnr_db(x, a_law_decode(a_law_encode(x))), 1))
+    assert got == [38.5, 38.5, 34.0]
+    assert list(a_law_encode(np.array([0.0, 0.01, 0.1, 0.5, 1.0]))) == [128, 148, 201, 239, 255]
+    sos = butter(2, 20, btype="highpass", fs=16000, output="sos")
+    g = lambda f: 2 * 20 * np.log10(abs(sosfreqz(sos, worN=[f], fs=16000)[1][0]))
+    assert close(g(20), -6.02) and close(g(5), -48.2, 0.05) and close(g(100), -0.01)
+    sos = butter(4, [300, 3400], btype="bandpass", fs=8000, output="sos")
+    g = lambda f: 2 * 20 * np.log10(abs(sosfreqz(sos, worN=[f], fs=8000)[1][0]))
+    assert close(g(300), -6.02) and close(g(3800), -79.29, 0.05)
+    b1, a1 = k_weighting(48000)[0]
+    assert np.allclose(b1, [1.53512485958697, -2.69169618940638, 1.19839281085285])   # ITU-R BS.1770 table
+    assert np.allclose(k_weighting(48000)[1][1], [1, -1.99004745483398, 0.99007225036621])
+    assert close(integrated_loudness(sample_sine(997, 48000, 48000), 48000), -3.01, 0.005)
+    assert close(integrated_loudness(loudness_normalize(0.1 * sample_sine(997, 16000, 16000)), 16000), -23.0, 1e-6)
+    assert kaldi_fbank_stacked(np.random.default_rng(0).standard_normal(64600)).shape == (201, 160)
+
+
+def test_ch24_streaming():
+    from vdd.stream import window_starts, sprt_thresholds, sprt_step, decision_latency, three_zone, ewma_step
+    assert list(window_starts(160000)) == [0, 32000, 64000, 96000] and list(window_starts(30000)) == [0]
+    a, b = sprt_thresholds(0.01, 0.01)
+    assert close(a, -4.595, 1e-3) and close(b, 4.595, 1e-3)
+    assert close(decision_latency(4, 2, 3, 0.06), 8.06, 1e-12)
+    assert three_zone(-3, -2.5, 2.6) == "block" and three_zone(0, -2.5, 2.6) == "abstain"
+    assert close(ewma_step(ewma_step(None, 2.0), 0.0), 1.4, 1e-12)
+    r = np.random.default_rng(1); err = {}
+    for rho in (0.0, 0.8):
+        wrong = 0
+        for _ in range(20000):
+            s, n, e = 0, 0, r.normal()
+            while True:
+                n += 1
+                e = rho * e + np.sqrt(1 - rho ** 2) * r.normal() if n > 1 else e
+                s, dec = sprt_step(s, -4.5 + 3 * e, a, b)
+                if dec != "continue":
+                    break
+            wrong += dec != "fake"
+        err[rho] = wrong / 20000
+    assert err[0.0] < 0.005 and 0.02 < err[0.8] < 0.04 and err[0.8] > 5 * err[0.0]   # Ch 24: ~0.3% vs ~3%
+    # streaming Mamba step == offline selective scan
+    T, D, N = 6, 3, 4
+    x, dl = r.normal(size=(T, D)), np.abs(r.normal(size=(T, D)))
+    A, Bs, Cs = -np.abs(r.normal(size=(D, N))), r.normal(size=(T, N)), r.normal(size=(T, N))
+    y_off, _ = selective_scan(x, dl, A, Bs, Cs, np.ones(D))
+    h = np.zeros((D, N))
+    for t in range(T):
+        y_t, h = mamba_stream_step(h, x[t], dl[t], A, Bs[t], Cs[t], np.ones(D))
+        assert np.allclose(y_t, y_off[t])
+
+
+def test_ch24_reverb_and_splices():
+    from vdd.augment import synthetic_rir, schroeder_rt60, cross_segment_mix, abstention_thresholds
+    assert close(schroeder_rt60(synthetic_rir(0.5)), 0.500, 0.005)
+    y, m = cross_segment_mix(np.zeros(64000), np.ones(64000), np.random.default_rng(0))
+    assert m.sum() == 40 and len(m) == 200 and close(y.max(), 1.0, 1e-12)
+    bb, ss_ = gaussian_scores(20000, 20000, 3.0, 0); d = 3.0
+    tl, th, ab_b, ab_s = abstention_thresholds(d * bb - d * d / 2, d * ss_ - d * d / 2, 0.01, 0.01)
+    assert close(tl, -2.533, 1e-3) and close(th, 2.626, 1e-3) and close(ab_b, 0.2551, 1e-4) and close(ab_s, 0.2444, 1e-4)
+
+
+def test_ch25_operational_metrics():
+    bb, ss_ = gaussian_scores(20000, 20000, 3.0, 0); d = 3.0
+    raw = fixed_threshold_report(bb, ss_, 0.0)
+    assert close(raw["fnr"], 0.50015, 1e-5) and close(raw["accuracy"], 0.74915, 1e-5)
+    cal = fixed_threshold_report(d * bb - d * d / 2, d * ss_ - d * d / 2, 0.0)
+    assert close(cal["accuracy"], 0.9344, 1e-4) and close(cal["fpr"], 0.06305, 1e-5)
+    pf = 1 / (1 + np.exp(np.r_[d * bb - d * d / 2, d * ss_ - d * d / 2])); isf = np.r_[np.zeros(20000), np.ones(20000)]
+    assert expected_calibration_error(pf, isf) < 0.005
+    assert close(expected_calibration_error(1 / (1 + np.exp(np.r_[bb, ss_])), isf), 0.0742, 1e-3)
+    lo, hi = bootstrap_ci(lambda b, s: eer(b, s)[0], bb[:2000], ss_[:2000], n_boot=300)
+    assert lo < eer(bb[:2000], ss_[:2000])[0] < hi and close(eer_ci_parametric(0.0655, 2000, 2000), 0.0108, 1e-4)
+
+
+def test_ch25_frontends_and_peft():
+    p = w2v_bert2_params()
+    assert p["total"] == 580493120 and p["per_layer"] == 24180288
+    assert close((w2v_model_params(1280, 48, 5120, True, "layer")["total"] + p["total"]) / 1e6, 1543.0, 0.1)
+    assert wpt_params() == 245760 and close(wpt_params() / p["total"], 0.00042, 1e-5)
+    assert 24 * 2 * lora_params(1024, 1024, 8) == 786432
+    r = np.random.default_rng(0)
+    x, W = r.normal(size=(5, 16)), r.normal(size=(16, 8))
+    assert np.allclose(lora_linear(x, W, r.normal(size=(16, 4)), np.zeros((4, 8)), 8.0), x @ W)
+    Q = r.normal(size=(4, 8)); Aq, Dq = haar_dwt_rows(Q)
+    assert np.allclose((Aq ** 2).sum() + (Dq ** 2).sum(), (Q ** 2).sum())                  # orthonormal
+    e = np.array([[1.0, 0.0]]); Wc = np.array([[1.0, 0.0], [0.0, 1.0]])
+    assert aam_softmax_loss(e, Wc, np.array([0]), m=0.2) > aam_softmax_loss(e, Wc, np.array([0]), m=0.0)
+    assert list(nearest_centroid(np.array([[0.9, 0.1], [0.1, 0.9]]), Wc.T)) == [0, 1]
+
+
+def test_ch26_localization():
+    lab = np.zeros(200, bool); lab[90:110] = True
+    g = labels_to_grid(lab, 20, 160)
+    assert g.sum() == 3 and len(g) == 25 and list(np.where(g)[0]) == [11, 12, 13]
+    pred = np.zeros(25, bool); pred[11:14] = True
+    assert segment_f1(pred, g) == 1.0
+    pred[11] = False; pred[20] = True
+    assert close(segment_f1(pred, g), 2 * 2 / (2 * 2 + 1 + 1), 1e-12)
+
+
+def test_ch27_provenance():
+    from scipy.signal import resample_poly
+    from vdd.provenance import ss_embed, ss_detect, sha256_bytes, pcm16_bytes
+    r = np.random.default_rng(0)
+    x = source_filter_vowel(120, [(700, 80), (1220, 90), (2600, 120)], 16000, 64000)
+    x = x / np.max(np.abs(x)) * 0.5 + 0.01 * r.standard_normal(64000)
+    y = ss_embed(x, 1234, -30)
+    assert close(10 * np.log10(np.mean((y - x) ** 2) / np.mean(x ** 2)), -30.0, 1e-9)
+    assert close(ss_detect(y, 1234), 8.04, 0.01) and close(np.sqrt(64000) * 10 ** (-30 / 20), 8.0, 0.01)
+    null = [ss_detect(x, k) for k in range(200)]
+    assert close(np.std(null), 1.86, 0.01) and close(np.max(np.abs(null)), 5.20, 0.01)
+    tel = resample_poly(telephony_bandpass(resample_poly(y, 1, 2), 8000, "nb"), 2, 1)
+    assert close(ss_detect(mu_law_decode(mu_law_encode(tel)), 1234), 8.09, 0.01)
+    assert sha256_bytes(pcm16_bytes(y)) != sha256_bytes(pcm16_bytes(y + 1 / 32768))
+    assert close(ss_detect(np.r_[0.0, y[:-1]], 1234), 5.35, 0.01)                         # Ex 27.2: 1-sample desync
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     bad = 0

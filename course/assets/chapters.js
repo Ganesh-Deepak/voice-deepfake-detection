@@ -97,6 +97,20 @@ const PARTS = [
         s: "One utterance through XLS-R and four backends, with every shape, parameter count and FLOP", tag: "3-6 hrs" },
     ]
   },
+  {
+    n: "Part VI", t: "Production and the 2026 Frontier",
+    d: "Phone channels, streaming decisions, fixed-threshold evaluation, new front ends, localisation and provenance",
+    ch: [
+      { id: "24", f: "ch24-telephony-streaming.html", t: "Telephony, Codecs and Streaming Detection",
+        s: "G.711 to EVS, A-law, 20 Hz high-pass, BS.1770 loudness, reverberation, windowed scoring, EWMA and SPRT with explicit state, three-zone decisions", tag: "90 min" },
+      { id: "25", f: "ch25-frontends-peft-eval.html", t: "Evaluation Reality, New Front Ends and Efficient Tuning",
+        s: "2026 benchmarks read critically, metrics at a fixed threshold, ECE and intervals, w2v-BERT 2.0 counted exactly, LoRA, wavelet prompts, source attribution", tag: "100 min" },
+      { id: "26", f: "ch26-localization-xai.html", t: "Partial Spoofs, Localisation and Explanations",
+        s: "Neural speech edits, frame labels and grids, Fake-F1, top-k pooling, cross-segment mixing, occlusion and sub-band ablation with faithfulness tests", tag: "80 min" },
+      { id: "27", f: "ch27-provenance-regulation.html", t: "Watermarks, Provenance and Regulation",
+        s: "A spread-spectrum watermark as a hypothesis test, AudioSeal and WavMark, C2PA hashing, EU AI Act Article 50, California's AI Transparency Act, defence in depth", tag: "75 min" },
+    ]
+  },
 ];
 
 /* flat list for prev/next */

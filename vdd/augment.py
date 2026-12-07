@@ -93,3 +93,70 @@ def logistic_calibrate(scores: np.ndarray, labels: np.ndarray, prior: float = 0.
         H = (X1 * (sw * p * (1 - p))[:, None]).T @ X1 + 1e-9 * np.eye(len(w))
         w -= np.linalg.solve(H, g)
     return w[:-1], w[-1]
+
+
+# ------------------------------------------------ Ch 24-26: reverberation, splices, abstention
+
+def synthetic_rir(rt60: float, fs: float = 16000, length_s: float | None = None, seed: int = 0,
+                  direct_delay_s: float = 0.002) -> np.ndarray:
+    """A statistical room impulse response: a direct-path impulse, then exponentially decaying
+    Gaussian noise whose energy falls by 60 dB in rt60 seconds (Schroeder's diffuse-tail model).
+    Amplitude decay rate: 3·ln(10)/rt60 per second.  -> (L,), peak-normalised."""
+    r = np.random.default_rng(seed)
+    L = int(fs * (length_s if length_s else 1.2 * rt60))
+    t = np.arange(L) / fs
+    h = r.standard_normal(L) * np.exp(-3 * np.log(10) * t / rt60)
+    d = int(direct_delay_s * fs)
+    h[:d] = 0.0
+    h[d] = 1.0 * np.max(np.abs(h))                                   # direct path
+    return h / np.max(np.abs(h))
+
+
+def schroeder_rt60(h: np.ndarray, fs: float = 16000) -> float:
+    """Estimate RT60 from an impulse response by backward integration (Schroeder), fitting the
+    -5 to -25 dB range of the energy decay curve (T20) and extrapolating to 60 dB."""
+    edc = np.cumsum((h ** 2)[::-1])[::-1]
+    edc_db = 10 * np.log10(edc / edc[0] + 1e-300)
+    i5, i25 = np.argmax(edc_db <= -5), np.argmax(edc_db <= -25)
+    slope = (edc_db[i25] - edc_db[i5]) / ((i25 - i5) / fs)          # dB per second
+    return float(-60 / slope)
+
+
+def reverberate(x: np.ndarray, rir: np.ndarray) -> np.ndarray:
+    """Convolve and keep the original length, matching the input RMS."""
+    from scipy.signal import fftconvolve
+    y = fftconvolve(x, rir)[:len(x)]
+    return y * np.sqrt(np.mean(x ** 2) / (np.mean(y ** 2) + 1e-12))
+
+
+def cross_segment_mix(real: np.ndarray, fake: np.ndarray, r, ratio: float = 0.2,
+                      frame: int = 320) -> tuple[np.ndarray, np.ndarray]:
+    """Partial-spoof augmentation: paste one segment of `fake` into `real` at a random position,
+    with segment length ratio·len (rounded to whole frames). Returns the audio and a frame-level
+    mask (True = manipulated) at `frame` samples per label (320 = 20 ms at 16 kHz).
+    A short raised-cosine crossfade at both joints avoids teaching the model a click detector."""
+    n = min(len(real), len(fake))
+    seg = max(frame, int(round(ratio * n / frame)) * frame)
+    start = int(r.integers(0, (n - seg) // frame + 1)) * frame
+    y = real[:n].copy()
+    fade = min(80, seg // 4)
+    w = np.ones(seg)
+    ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(fade) / fade)
+    w[:fade], w[-fade:] = ramp, ramp[::-1]
+    y[start:start + seg] = (1 - w) * y[start:start + seg] + w * fake[start:start + seg]
+    mask = np.zeros(n // frame, bool)
+    mask[start // frame:(start + seg) // frame] = True
+    return y, mask
+
+
+def abstention_thresholds(llr_bona: np.ndarray, llr_spoof: np.ndarray, max_fpr: float, max_fnr: float):
+    """Three-zone thresholds from calibrated dev LLRs (higher = bona fide, positive = fake):
+    t_low  = largest threshold with P(bona LLR < t_low) <= max_fpr      (blocking real users is rare)
+    t_high = smallest threshold with P(spoof LLR > t_high) <= max_fnr   (passing fakes is rare)
+    Trials between them are abstained on. Returns (t_low, t_high, abstain rate on bona, on spoof)."""
+    t_low = float(np.quantile(llr_bona, max_fpr))
+    t_high = float(np.quantile(llr_spoof, 1 - max_fnr))
+    if t_high < t_low:                                                # well separated: no abstain zone
+        t_low = t_high = 0.5 * (t_low + t_high)
+    ab = lambda s: float(np.mean((s >= t_low) & (s <= t_high)))
+    return t_low, t_high, ab(llr_bona), ab(llr_spoof)

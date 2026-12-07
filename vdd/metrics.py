@@ -83,3 +83,65 @@ def gaussian_scores(n_b: int, n_s: int, d_prime: float, seed: int = 0):
     """Bona ~ N(d', 1), spoof ~ N(0, 1). Theoretical EER = Φ(-d'/2)."""
     r = np.random.default_rng(seed)
     return r.normal(d_prime, 1.0, n_b), r.normal(0.0, 1.0, n_s)
+
+
+# ------------------------------------------------ Ch 25: operational metrics at a fixed threshold
+
+def fixed_threshold_report(bona, spoof, tau: float, n_rejected: int = 0) -> dict:
+    """What a deployed system experiences at its shipped threshold (higher score = bona fide).
+    'positive' = FAKE, as in commercial leaderboards: FPR = real flagged as fake,
+    FNR = fake passed as real. n_rejected files the system declined are reported, not scored."""
+    tp = np.sum(spoof < tau); fn = np.sum(spoof >= tau)          # fakes caught / missed
+    fp = np.sum(bona < tau); tn = np.sum(bona >= tau)            # reals flagged / passed
+    n = tp + fn + fp + tn
+    prec = tp / (tp + fp) if tp + fp else 0.0
+    rec = tp / (tp + fn) if tp + fn else 0.0
+    return {"accuracy": float((tp + tn) / n), "fpr": float(fp / (fp + tn)), "fnr": float(fn / (fn + tp)),
+            "f1": float(2 * prec * rec / (prec + rec)) if prec + rec else 0.0,
+            "rejection_rate": float(n_rejected / (n + n_rejected))}
+
+
+def bootstrap_ci(metric, bona, spoof, n_boot: int = 1000, alpha: float = 0.05, seed: int = 0):
+    """Percentile bootstrap CI of metric(bona, spoof), resampling each class with replacement.
+    Trials are treated as independent; shared speakers or generators make the true interval wider."""
+    r = np.random.default_rng(seed)
+    vals = np.array([metric(r.choice(bona, len(bona)), r.choice(spoof, len(spoof))) for _ in range(n_boot)])
+    return float(np.quantile(vals, alpha / 2)), float(np.quantile(vals, 1 - alpha / 2))
+
+
+def eer_ci_parametric(eer_value: float, n_bona: int, n_spoof: int, z: float = 1.96) -> float:
+    """Half-width of the normal-approximation EER interval used e.g. by Fake-Mamba:
+    z·sqrt(0.5·EER(1-EER)(n_b + n_s)/(n_b n_s))."""
+    return float(z * np.sqrt(0.5 * eer_value * (1 - eer_value) * (n_bona + n_spoof) / (n_bona * n_spoof)))
+
+
+def expected_calibration_error(p_fake: np.ndarray, is_fake: np.ndarray, n_bins: int = 10) -> float:
+    """ECE: occupancy-weighted |accuracy - confidence| over equal-width confidence bins, for the
+    predicted class (confidence = max(p, 1-p))."""
+    conf = np.maximum(p_fake, 1 - p_fake)
+    pred = p_fake >= 0.5
+    correct = (pred == is_fake.astype(bool)).astype(float)
+    edges = np.linspace(0.5, 1.0, n_bins + 1)
+    ece = 0.0
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (conf >= lo) & ((conf < hi) | (hi == 1.0))
+        if m.any():
+            ece += m.mean() * abs(correct[m].mean() - conf[m].mean())
+    return float(ece)
+
+
+def segment_f1(pred_fake: np.ndarray, true_fake: np.ndarray) -> float:
+    """Manipulated-class F1 over frames (PartialEdit's Fake-F1). Inputs are boolean frame masks
+    at the SAME resolution (e.g. labels at 20 ms resampled to the model's 160 ms grid)."""
+    p, t = pred_fake.astype(bool), true_fake.astype(bool)
+    tp = np.sum(p & t); fp = np.sum(p & ~t); fn = np.sum(~p & t)
+    return float(2 * tp / (2 * tp + fp + fn)) if tp + fp + fn else 1.0
+
+
+def labels_to_grid(labels: np.ndarray, src_ms: float, dst_ms: float, rule: str = "any") -> np.ndarray:
+    """Resample a frame-label mask from src_ms to dst_ms frames (dst a multiple of src).
+    rule 'any': a coarse frame is fake if any fine frame in it is; 'majority': if most are."""
+    k = int(round(dst_ms / src_ms))
+    n = len(labels) // k
+    blocks = labels[:n * k].reshape(n, k)
+    return blocks.any(1) if rule == "any" else blocks.mean(1) > 0.5

@@ -403,3 +403,122 @@ def source_filter_vowel(f0: float, formants: list[tuple[float, float]], fs: floa
         a = np.array([1.0, -2 * r * np.cos(th), r * r])
         y = iir_filter(np.array([1.0 - r]), a, y)
     return y
+
+
+# ---------------------------------------------------- Ch 24: telephony and anti-shortcut preprocessing
+
+def a_law_encode(x: np.ndarray, A: float = 87.6) -> np.ndarray:
+    """G.711 A-law companding (continuous form), then 8-bit codes 0..255.
+    F(x) = sign(x)·A|x|/(1+ln A)            for |x| < 1/A
+         = sign(x)·(1+ln(A|x|))/(1+ln A)    for 1/A <= |x| <= 1"""
+    ax = np.abs(x)
+    y = np.where(ax < 1 / A, A * ax / (1 + np.log(A)),
+                 (1 + np.log(np.maximum(A * ax, 1e-12))) / (1 + np.log(A)))
+    y = np.sign(x) * y
+    return np.round((y + 1) / 2 * 255).astype(np.int64)
+
+
+def a_law_decode(c: np.ndarray, A: float = 87.6) -> np.ndarray:
+    y = 2 * (c.astype(np.float64) / 255) - 1
+    ay = np.abs(y)
+    x = np.where(ay < 1 / (1 + np.log(A)), ay * (1 + np.log(A)) / A,
+                 np.exp(ay * (1 + np.log(A)) - 1) / A)
+    return np.sign(y) * x
+
+
+def highpass_zero_phase(x: np.ndarray, fs: float = 16000, fc: float = 20.0, order: int = 2) -> np.ndarray:
+    """Butterworth high-pass run forward and backward (zero phase). Removes DC and sub-audible
+    rumble, which otherwise differ systematically between microphones and generators."""
+    from scipy.signal import butter, sosfiltfilt
+    sos = butter(order, fc, btype="highpass", fs=fs, output="sos")
+    return sosfiltfilt(sos, x)
+
+
+def telephony_bandpass(x: np.ndarray, fs: float, mode: str = "nb", order: int = 4) -> np.ndarray:
+    """Band-limit like a telephone channel: narrowband 300-3400 Hz (8 kHz codecs) or
+    wideband 50-7000 Hz (16 kHz codecs). Zero-phase Butterworth."""
+    from scipy.signal import butter, sosfiltfilt
+    lo, hi = (300.0, 3400.0) if mode == "nb" else (50.0, 7000.0)
+    sos = butter(order, [lo, hi], btype="bandpass", fs=fs, output="sos")
+    return sosfiltfilt(sos, x)
+
+
+def k_weighting(fs: float):
+    """ITU-R BS.1770 K-weighting at any sample rate: a high shelf (about +4 dB above ~1.7 kHz,
+    the acoustic effect of the head) then a 2nd-order high-pass (RLB curve, ~38 Hz).
+    Coefficients from the bilinear-transform parameterisation of B. De Man (2014), which
+    reproduces the ITU's published 48 kHz coefficients. Returns [(b, a), (b, a)]."""
+    K = np.tan(np.pi * 1681.974450955533 / fs)
+    Q, Vh = 0.7071752369554196, 10 ** (3.999843853973347 / 20)
+    Vb = Vh ** 0.4996667741545416
+    a0 = 1 + K / Q + K * K
+    shelf = (np.array([(Vh + Vb * K / Q + K * K) / a0, 2 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0]),
+             np.array([1.0, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0]))
+    K = np.tan(np.pi * 38.13547087602444 / fs)
+    Q = 0.5003270373238773
+    a0 = 1 + K / Q + K * K
+    hp = (np.array([1.0, -2.0, 1.0]), np.array([1.0, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0]))
+    return [shelf, hp]
+
+
+def integrated_loudness(x: np.ndarray, fs: float = 16000) -> float:
+    """BS.1770-4 integrated loudness of a mono signal in LUFS: K-weight, 400 ms blocks with
+    75% overlap, absolute gate at -70 LUFS, relative gate 10 LU below the gated mean.
+    Returns -inf for silence. Clips shorter than one block return the ungated value."""
+    from scipy.signal import lfilter
+    y = x.astype(np.float64)
+    for b, a in k_weighting(fs):
+        y = lfilter(b, a, y)
+    T = int(round(0.4 * fs)); step = int(round(0.1 * fs))
+    if len(y) < T:
+        ms = np.mean(y ** 2)
+        return float(-0.691 + 10 * np.log10(ms)) if ms > 0 else float("-inf")
+    starts = np.arange(0, len(y) - T + 1, step)
+    z = np.array([np.mean(y[s:s + T] ** 2) for s in starts])            # mean square per block
+    with np.errstate(divide="ignore"):
+        l = -0.691 + 10 * np.log10(z)
+    z1 = z[l > -70]
+    if len(z1) == 0:
+        return float("-inf")
+    rel = -0.691 + 10 * np.log10(np.mean(z1)) - 10
+    z2 = z[(l > -70) & (l > rel)]
+    return float(-0.691 + 10 * np.log10(np.mean(z2)))
+
+
+def loudness_normalize(x: np.ndarray, fs: float = 16000, target: float = -23.0) -> np.ndarray:
+    """Scale to a target integrated loudness (EBU R128's -23 LUFS by default)."""
+    L = integrated_loudness(x, fs)
+    if not np.isfinite(L):
+        return x
+    return x * 10 ** ((target - L) / 20)
+
+
+def kaldi_mel(n_mels: int, n_fft: int, fs: float, fmin: float = 20.0, fmax: float | None = None) -> np.ndarray:
+    """Kaldi-style mel filterbank: mel = 1127 ln(1 + f/700), triangles linear in MEL. -> (M, K)"""
+    fmax = fs / 2 if fmax is None else fmax
+    mel = lambda f: 1127.0 * np.log(1.0 + np.asarray(f) / 700.0)
+    edges = np.linspace(mel(fmin), mel(fmax), n_mels + 2)                 # in mel
+    fm = mel(np.arange(n_fft // 2 + 1) * fs / n_fft)                      # bin centres in mel
+    fb = np.zeros((n_mels, n_fft // 2 + 1))
+    for m in range(n_mels):
+        lo, c, hi = edges[m], edges[m + 1], edges[m + 2]
+        fb[m] = np.maximum(0, np.minimum((fm - lo) / (c - lo), (hi - fm) / (hi - c)))
+    return fb
+
+
+def kaldi_fbank_stacked(x: np.ndarray, fs: float = 16000, n_mels: int = 80, stride: int = 2) -> np.ndarray:
+    """The w2v-BERT 2.0 / SeamlessM4T input, simplified: Kaldi framing (25 ms, 10 ms hop,
+    snip_edges), per-frame DC removal, pre-emphasis 0.97, Povey window (Hann^0.85), 512-pt
+    power spectrum, 80 Kaldi-mel log energies, per-utterance mean/variance normalisation,
+    then pairs of consecutive frames concatenated: (N,) -> (T // 2, 2·80) = (T', 160).
+    Not bit-exact with the reference extractor; shapes and frame rate are."""
+    win, hop, n_fft = int(0.025 * fs), int(0.010 * fs), 512
+    fr = frame(x.astype(np.float64), win, hop)                            # (T, 400)
+    fr = fr - fr.mean(1, keepdims=True)
+    fr = np.concatenate([fr[:, :1] * (1 - 0.97), fr[:, 1:] - 0.97 * fr[:, :-1]], axis=1)
+    povey = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(win) / (win - 1))) ** 0.85
+    P = np.abs(np.fft.rfft(fr * povey, n_fft, axis=1)) ** 2               # (T, 257)
+    E = np.log(np.maximum(P @ kaldi_mel(n_mels, n_fft, fs).T, 1.1921e-7))  # (T, 80)
+    E = (E - E.mean(0)) / (E.std(0) + 1e-7)
+    T2 = E.shape[0] // stride
+    return E[:T2 * stride].reshape(T2, stride * n_mels)                  # (T', 160)

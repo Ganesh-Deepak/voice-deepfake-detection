@@ -3,7 +3,9 @@
 A complete, interactive course for building and understanding voice deepfake (spoofing) detectors: from *"what is a
 sample"* through the Fourier transform, mel/LFCC/CQCC features and speech production, to self-supervised encoders
 (wav2vec 2.0, XLS-R, MMS, HuBERT, WavLM) and the backends that sit on them (AASIST, MHFA, Conformer + TCM, Mamba,
-Mamba-2, Hydra, Gated DeltaNet, XLSR-Mamba, Fake-Mamba and XLSR-MamBo, including the MamBo-3-Hydra-N3 configuration).
+Mamba-2, Hydra, Gated DeltaNet, XLSR-Mamba, Fake-Mamba and XLSR-MamBo, including the MamBo-3-Hydra-N3 configuration), and on to
+production: telephone channels and streaming decisions, fixed-threshold evaluation, w2v-BERT 2.0 and parameter-efficient
+tuning, partial-spoof localisation, watermarking and provenance.
 
 It is built in the same "Field Manual" design system as
 [Transformers From Scratch](https://github.com/Ganesh-Deepak/transformers-from-scratch) and plugs into the same library
@@ -15,27 +17,33 @@ timer**. Every section is always on the page; nothing changes state unless the r
 ```bash
 python3 -m http.server 8000 --directory course      # then open http://127.0.0.1:8000/
 pip install -r requirements.txt                     # numpy, scipy
-python tests/test_vdd.py                            # 35 test groups: every number the course computes
+python tests/test_vdd.py                            # 42 test groups: every number the course computes
 ```
 
 ## What's here
 
 ```
-course/                 24 chapters + home page (open index.html)
+course/                 28 chapters + home page (open index.html)
   assets/               style.css, course.js, axes.js, viz.js, fonts/  (vendored design system)
                         widgets.js   this course's 7 interactive figures
                         chapters.js  the outline (order lives here and nowhere else)
                         courses.js   the library registry, with this course added
 vdd/                    reference implementation, numpy only, shapes on every line
   dsp.py                sampling, quantization, convolution, filters, DFT/FFT, STFT/ISTFT,
-                        mel/linear filterbanks, MFCC, LFCC, CQT, CQCC, deltas, LPC (Levinson)
-  metrics.py            EER, DET curves, minDCF/actDCF (ASVspoof 5), Cllr, t-DCF constants
+                        mel/linear filterbanks, MFCC, LFCC, CQT, CQCC, deltas, LPC (Levinson),
+                        A-law, telephony band-pass, 20 Hz zero-phase HPF, BS.1770 loudness, Kaldi fbank
+  metrics.py            EER, DET curves, minDCF/actDCF (ASVspoof 5), Cllr, t-DCF constants;
+                        fixed-threshold reports, bootstrap/parametric CIs, ECE, Fake-F1, label grids
   models.py             conv arithmetic, receptive fields, wav2vec 2.0 frame and parameter counts,
                         attention, attentive pooling, MHFA, TCM attention, Conformer/TCM counts,
-                        AASIST shape trace, sinc filters, MFM, losses, Mamba block counts
+                        AASIST shape trace, sinc filters, MFM, losses, Mamba block counts,
+                        w2v-BERT 2.0 counts, LoRA, wavelet prompts, AAM softmax, nearest centroid
   ssm.py                ZOH, LTI recurrence = convolution, selective scan, SSD (recurrent = matrix),
                         Hydra quasiseparable mixer (matrix = two shifted scans), Gated DeltaNet
-  augment.py            RawBoost (LnL, ISD, SSI) following the released code; logistic calibration/fusion
+  augment.py            RawBoost (LnL, ISD, SSI) following the released code; logistic calibration/fusion;
+                        synthetic RIRs and Schroeder RT60, cross-segment mixing, abstention thresholds
+  stream.py             windowing, EWMA and SPRT with explicit state, three-zone decisions, latency
+  provenance.py         toy spread-spectrum watermark (embed/detect) and byte hashing (C2PA-style)
 tests/
   test_vdd.py           asserts every quoted number and every recurrent/parallel equivalence
   check_ui.js           structure, WCAG contrast in both themes, colour-blind-safe axis hues,
@@ -52,6 +60,7 @@ tests/
 | **III · SSL Frontends** | 13–16 | wav2vec 2.0 in full; XLS-R and MMS with cost tables; HuBERT and WavLM; plugging an encoder into a detector |
 | **IV · Backends** | 17–21 | AASIST traced through its code; pooling and MHFA; Conformer and TCM; state space models from S4 to Hydra and Gated DeltaNet; Mamba detectors and XLSR-MamBo |
 | **V · Making It Work** | 22–23 | RawBoost, codecs, shortcuts, checkpoint selection, calibration and fusion; the capstone trace and build plan |
+| **VI · Production and the 2026 Frontier** | 24–27 | Telephony codecs, loudness and high-pass hygiene, reverberation, streaming with EWMA/SPRT and abstention; 2026 benchmarks read critically, fixed-threshold metrics and intervals, w2v-BERT 2.0, LoRA and wavelet prompt tuning, source attribution; partial-spoof localisation and faithful explanations; watermarks, C2PA and the 2026 disclosure laws |
 
 Every chapter has worked examples with every number shown, shape annotations on every tensor, about three quiz
 questions per major section with explanations of the distractors, 4–6 exercises with solutions, and sources.
@@ -64,6 +73,11 @@ questions per major section with explanations of the distractors, 4–6 exercise
 - Results tables are copied from the paper that reports them, with the paper named.
 - Every number the course computes itself is asserted in `tests/test_vdd.py`; claims that disagreed with the computation
   were corrected to the measured value.
+
+## Reviews
+
+`docs/GAP-ANALYSIS-REVIEW.md` checks the December 2026 gap analysis that motivated Part VI claim by claim against primary
+sources: what was verified, what was corrected, and what this course deliberately does not repeat.
 
 ## Deploy (GitHub Pages)
 

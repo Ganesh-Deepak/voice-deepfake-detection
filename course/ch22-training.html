@@ -18,7 +18,7 @@ meet, data handling that removes shortcuts, checkpoint selection that does not o
 decisions, and fusion of systems whose errors differ. This chapter derives RawBoost exactly as the released code implements it, then treats each of
 the other levers with numbers.</p>
 
-<div class="mn orient"><span class="k">Builds on</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; FIR filters, convolutive channels<br><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; EER, DCF, calibration, the silence shortcut<br><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; the recipes being compared<div class="sep"></div><span class="k">Leads to</span><a href="ch23-capstone.html">Ch&nbsp;23</a> &mdash; the full pipeline<div class="sep"></div><span class="k">Why this chapter</span>The gap between 0.8% on 2021 LA and 5–8% on In-the-Wild is a generalisation gap. These are the tools for it.</div>
+<div class="mn orient"><span class="k">Builds on</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; FIR filters, convolutive channels<br><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; EER, DCF, calibration, the silence shortcut<br><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; the recipes being compared<div class="sep"></div><span class="k">Leads to</span><a href="ch23-capstone.html">Ch&nbsp;23</a> &mdash; the full pipeline<br><a href="ch24-telephony-streaming.html">Ch&nbsp;24</a> &mdash; telephony codecs, loudness and high-pass hygiene, streaming<div class="sep"></div><span class="k">Why this chapter</span>The gap between 0.8% on 2021 LA and 5–8% on In-the-Wild is a generalisation gap. These are the tools for it.</div>
 
 <div class="box intuition">
 <span class="t">The whole chapter in six sentences</span>
@@ -169,6 +169,11 @@ checkpoint-to-checkpoint variance on exactly these.</li>
 <li><b>Explainability.</b> Attention maps, layer weights and sub-band ablations show where a model looks; using them to find shortcuts is more valuable than using them to
 decorate results.</li>
 </ul>
+
+<div class="box gotcha">
+<span class="t">Two more shortcuts to remove before training</span>
+<p style="margin-bottom:0">Silence is not the only pipeline cue. DC offsets and sub-20 Hz rumble, and absolute loudness, also differ between recording pipelines and generators. Chapter 24 removes them identically for every clip: a zero-phase 20 Hz high-pass (−6 dB at 20 Hz, −0.01 dB at 100 Hz) and ITU-R BS.1770 loudness normalisation to −23 LUFS, and adds narrowband codecs, reverberation and overlap to the augmentation list.</p>
+</div>
 
 <h2>Mental model to keep</h2>
 <ul>

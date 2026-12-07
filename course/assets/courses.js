@@ -165,8 +165,8 @@ const AIE_COURSES = [
   "store": "voicedd-progress-v1",
   "ink": 4,
   "status": "live",
-  "chapters": 24,
-  "hours": 34,
+  "chapters": 28,
+  "hours": 40,
   "track": "Breadth"
  }
 ];

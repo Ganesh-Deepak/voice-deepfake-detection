@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 25 — Evaluation Reality, New Front Ends and Efficient Tuning</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>25 · Evaluation Reality, New Front Ends and Efficient Tuning</h1>
+<p class="lead">By late 2026 the numbers that matter have moved. Pooled EER on ASVspoof sets is no longer the whole story: independent
+benchmarks score commercial and open systems at their shipped threshold on files they have never seen, in six container formats, and most
+systems land near chance. At the same time the front end has changed (w2v-BERT 2.0, a Conformer encoder fed by filterbanks rather than a
+waveform), and the best results come from training under 1% of its parameters. This chapter reads the new evidence critically, computes the
+metrics it uses, traces the new encoder's shapes and parameters, and derives the parameter-efficient methods: LoRA, prompt tuning with wavelets,
+and margin-based source attribution.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; EER, DCF, calibration<br><a href="ch13-wav2vec2.html">Ch&nbsp;13</a>&ndash;<a href="ch16-ssl-frontend.html">16</a> &mdash; SSL encoders, layer weighting<br><a href="ch19-conformer-tcm.html">Ch&nbsp;19</a> &mdash; Conformer blocks<br><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; calibration<br><a href="ch24-telephony-streaming.html">Ch&nbsp;24</a> &mdash; preprocessing, thresholds<div class="sep"></div><span class="k">Leads to</span><a href="ch26-localization-xai.html">Ch&nbsp;26</a> &mdash; frame-level decisions and explanations<div class="sep"></div><span class="k">Why this chapter</span>A detector is judged by what it does at one threshold on unfamiliar audio. Everything else is a proxy.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">EER picks the best threshold after seeing the test labels, so it measures separability; a deployed detector has one threshold
+fixed in advance, and accuracy, FPR and FNR at that threshold can be near chance for a system whose EER is good, which is what the 2026
+format-diverse and multilingual benchmarks report for most models. Calibration is the bridge: a calibrated LLR has a principled threshold (0, or
+−ln β), and we measure calibration with Cllr and the expected calibration error. Every reported number needs an interval; with 2,000 trials per class an EER of
+6.5% is only known to about ±1 point, and shared speakers make even that optimistic. w2v-BERT 2.0 replaces XLS-R's convolutional waveform encoder with 80 log-mel
+filterbanks stacked in pairs, (T, 160) at 50 frames per second, followed by 24 Conformer layers: 580,493,120 parameters, which we count exactly. Training all of them
+is unnecessary: LoRA adds a rank-r update (786,432 parameters for rank 8 on the query and value maps of all 24 layers), and Wavelet Prompt Tuning trains about 0.04% of
+the model's size in prompt vectors and reached 1–2% EER on the 2026 Arabic challenge. Detection is a two-class question; attribution (which generator?) is a many-class
+metric-learning problem solved with angular margins and nearest-centroid classification.</p>
+</div>
+
+<h2>25.1 · What the 2026 benchmarks actually say</h2>
+
+<p>Three independent sources, read with their limits.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>benchmark</th><th>what it tests</th><th>headline result</th><th>caveats</th></tr></thead>
+<tbody>
+<tr><td><b>Speech DF Arena</b> (Dowerah et al.)</td><td>open models on 14 public sets; EER per set; robustness to noise, music, reverb, overlap</td><td>best average EER 13.84% (XLSR+SLS), pooled 15.68%; XLSR-Mamba 14.21% average but 20.12% pooled</td><td>public test sets that overlap with many models' training data</td></tr>
+<tr><td><b>Podonos</b> leaderboard</td><td>4,524 English clips (2,262 real from VCTK, LJ Speech, LibriTTS; 2,262 fake from about 25 undisclosed generators), 6 formats (MP3, WAV, FLAC, OGG, M4A, WebM); each system at its default threshold</td><td>9 of the 11 downloadable systems at 47.63–62.89% accuracy</td><td>described in detail only by a vendor report whose own model tops it; commercial entries self-submit predictions; VCTK is also ASVspoof 2019's source corpus</td></tr>
+<tr><td><b>VoxENES</b></td><td>English and Spanish, many generators, channel conditions</td><td>only one system (AST) below 30% EER overall (28.98%); AASIST2 57.86%; MP3 at 64 kbit/s raised AST-ASVspoof5's EER from 26.7% to 48.4%</td><td>a single paper's systems and checkpoints; white noise <i>lowered</i> one model's EER to 17.4%, a sign of shortcut features</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The pooled-versus-average gap in the Arena row matters. <b>Average EER</b> computes EER on each set with its own best threshold, then averages. <b>Pooled EER</b>
+puts all trials together with one threshold. A model whose score scale shifts between datasets (XLSR-Mamba: 14.21% versus 20.12%) is fine on each set
+separately and bad with one global threshold, which is the only kind a deployment has.</p>
+
+<div class="box gotcha">
+<span class="t">Reading a leaderboard critically</span>
+<p style="margin-bottom:0">Ask four questions of any headline number. <b>Who ran it?</b> (A vendor ranking itself first is a claim, not a measurement.)
+<b>Could the test audio be in the training data?</b> (VCTK, LJ Speech and LibriTTS are in many training sets; a perfect score on a public set is a warning.)
+<b>At which threshold?</b> (EER, a fixed threshold, or a threshold tuned on the test set.) <b>How many independent units?</b> (Thousands of clips from tens of
+speakers and generators give much wider uncertainty than the clip count suggests.) The same questions apply to the models: the Pellav3 card reports 0.55% EER
+on ASVspoof 2021 DF and 1% on In-the-Wild but has no paper and undisclosed training data, and it separates one Arena set perfectly; leakage cannot be ruled out.</p>
+</div>
+
+<h2>25.2 · Metrics at a fixed threshold</h2>
+
+<p>Commercial evaluations call <b>fake the positive class</b>. With the course's convention (higher score = bona fide, accept when s ≥ τ):</p>
+<div class="mathblock">
+TP = fakes with s &lt; τ &nbsp; FN = fakes with s ≥ τ &nbsp; FP = real with s &lt; τ &nbsp; TN = real with s ≥ τ<br>
+FPR = FP / (FP + TN) (real flagged) &nbsp; FNR = FN / (FN + TP) (fakes passed) &nbsp; F1 = 2TP / (2TP + FP + FN)
+<span class="lbl">vdd/metrics.py: fixed_threshold_report; files a system refuses to score are counted separately as a rejection rate</span>
+</div>
+
+<div class="example">
+<span class="t">Worked example: same detector, three verdicts</span>
+<p>Scores from the d′ = 3 model (bona fide N(3, 1), fake N(0, 1), 20,000 each; EER 6.7%).</p>
+<div class="step"><div class="i">1</div><div><b>Raw score, threshold 0</b> (a natural-looking default): half of all fakes score above 0, so FNR = 50.0% and accuracy 74.9%.</div></div>
+<div class="step"><div class="i">2</div><div><b>Calibrated LLR, threshold 0</b>: ℓ = 3s − 4.5 (the exact LLR for this model). Now accuracy is 93.4%, FPR 6.3%, FNR 6.8%: the EER operating point, chosen without looking at test labels.</div></div>
+<div class="step"><div class="i">3</div><div>The ranking is identical in both cases, so EER, minDCF and the ROC are identical. Only calibration changed, and it moved accuracy by 18.5 points. A leaderboard at shipped thresholds measures calibration under shift as much as discrimination.</div></div>
+</div>
+
+<h3>Calibration error</h3>
+<p>Cllr (Chapter 9) is the principled measure for LLRs. Many reports instead give the <b>expected calibration error</b>: bin predictions by confidence
+max(p, 1 − p), and average |accuracy − confidence| over bins weighted by occupancy. For the example above: ECE = 0.004 for the calibrated LLRs and 0.074 when raw scores
+are pushed through a sigmoid as if they were LLRs (<code>expected_calibration_error</code>). ECE depends on the binning and hides direction (over- versus under-confidence);
+report it with Cllr and a reliability diagram, not instead of them.</p>
+
+<h3>Uncertainty</h3>
+<p>EER from 2,000 trials per class is a random variable. Two ways to bound it, asserted in <code>test_ch25_operational_metrics</code>:</p>
+<ul>
+<li><b>Percentile bootstrap</b>: resample each class with replacement, recompute EER, take the 2.5% and 97.5% quantiles. For the example, about [5.7%, 7.3%].</li>
+<li><b>Normal approximation</b>: half-width z·√(0.5·EER(1 − EER)(n<sub>b</sub> + n<sub>s</sub>)/(n<sub>b</sub>n<sub>s</sub>)) = 1.08 points at EER 6.55% with 2,000 per class.</li>
+</ul>
+<p>Both assume independent trials. In real sets, clips share speakers, generators and recording sessions; resample those units (speakers, or attack systems) instead of
+clips, and the interval widens, often by a factor of several. Two systems whose intervals overlap heavily should not be ranked.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · evaluation">
+  <div class="qitem" data-answer="1">
+    <div class="qq">Model A: average EER 13.8%, pooled 15.7%. Model B: average 14.2%, pooled 20.1%. Which suits a deployment with one global threshold, and why?</div>
+    <div class="opts"><div class="opt">B: lower is better on average</div><div class="opt">A: its scores mean the same thing across datasets, so one threshold works nearly as well as per-set thresholds</div><div class="opt">They are equivalent</div><div class="opt">Neither; EER is irrelevant</div></div>
+    <div class="expl"><b>Answer.</b> The pooled-minus-average gap measures how much the score scale drifts between conditions. B's drift is large.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">A system reports 0.3% EER on ASVspoof 2019 LA and 52% accuracy on a format-diverse benchmark at its default threshold. Which explanation does NOT fit?</div>
+    <div class="opts"><div class="opt">Its threshold is miscalibrated for the new data</div><div class="opt">The new formats and generators are outside its training distribution</div><div class="opt">It learned dataset-specific shortcuts</div><div class="opt">Its 0.3% EER means it must be at least 99% accurate everywhere</div></div>
+    <div class="expl"><b>Answer.</b> EER on one set says nothing about another set, and nothing about a fixed threshold.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why does resampling speakers instead of clips usually widen a bootstrap interval?</div>
+    <div class="opts"><div class="opt">Clips from one speaker are correlated, so the effective number of independent observations is closer to the number of speakers than the number of clips</div><div class="opt">There are more speakers than clips</div><div class="opt">Speakers have higher EER</div><div class="opt">It does not</div></div>
+    <div class="expl"><b>Answer.</b> The same argument applies to generators: 25 attack systems are 25 samples of "what attackers use", however many clips each produced.</div>
+  </div>
+</div>
+
+<h2>25.3 · w2v-BERT 2.0: a Conformer encoder on filterbanks</h2>
+
+<p>w2v-BERT 2.0 is the speech encoder of Meta's Seamless models, pre-trained on 4.5 million hours in 143+ languages (Seamless Communication, 2023), about
+ten times XLS-R's 436,000 hours. Its interface differs from XLS-R's in the first stage.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>stage</th><th>shape for 64,600 samples</th><th class="num">parameters</th><th>notes</th></tr></thead>
+<tbody>
+<tr><td>Kaldi fbank: 25 ms Povey window, 10 ms hop, 80 mel bins, log, per-utterance mean/variance normalisation</td><td>(402, 80)</td><td class="num">0</td><td>100 frames/s; replaces XLS-R's 7-layer conv encoder (4.2M parameters)</td></tr>
+<tr><td>stack pairs of frames (stride 2)</td><td>(201, 160)</td><td class="num">0</td><td>50 frames/s, the same 20 ms rate as XLS-R</td></tr>
+<tr><td>feature projection: LayerNorm(160) + Linear(160, 1024)</td><td>(201, 1024)</td><td class="num">165,184</td><td></td></tr>
+<tr><td>24 Conformer layers: ½FFN, MHSA (16 heads, relative-key positions over offsets −64…+8), conv module (depthwise k = 31), ½FFN, LN</td><td>25 × (201, 1024)</td><td class="num">24 × 24,180,288</td><td>per layer: 2 FFNs 8,395,776 each, attention 4,205,120, conv module 3,181,568</td></tr>
+<tr><td><b>total (incl. masked-frame embedding)</b></td><td></td><td class="num"><b>580,493,120</b></td><td>≈ 580.5M, matching published model cards</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Configuration from the Hugging Face <code>facebook/w2v-bert-2.0</code> config and Wav2Vec2BertModel; counted in <code>w2v_bert2_params</code> and the fbank
+shapes in <code>kaldi_fbank_stacked</code> (shapes and frame rate match the reference extractor; values are not bit-exact). The asymmetric position window
+(64 frames back, 8 forward) reflects the model's speech-to-text origin.</p>
+
+<p>Two consequences for detection. First, the input is a <b>log-mel spectrogram</b>: phase is discarded and the 80 mel bands compress 4–8 kHz into a few
+channels, the region that Chapters 6 and 8 identified as rich in vocoder artifacts. That the model still detects well says the evidence it uses is not only
+high-band fine structure. Second, per-utterance normalisation of the filterbanks removes level and channel offsets, the same effect as the loudness normalisation of
+Chapter 24.</p>
+
+<div class="example">
+<span class="t">Dual-view front ends (Pellav3)</span>
+<p>Pellav3 runs two encoders on the same 4 s window: XLS-R 1B (48 layers, 1,280-d; a learned mixture of its 49 hidden states) and w2v-BERT 2.0 (a mixture of 25 states).
+Each mixture goes to 256-d and two Res2Net-style blocks; the two are concatenated to 512-d, pass two shared blocks, attentive statistics pooling (mean and standard
+deviation, 1,024-d) and Linear(1024, 1). The encoders are 962.5M + 580.5M = 1,543.0M parameters, consistent with the card's 1,544.09M total. Two views pre-trained on
+different inputs (raw waveform versus filterbanks) and data make different errors, which is the classic argument for fusion (Chapter 22), here done inside one network.
+The cost is about five times the compute of XLS-R 300M.</p>
+</div>
+
+<h3>Lighter back ends on all layers</h3>
+<p><b>SLS</b> (sensitive layer selection, Zhang et al. 2024) feeds every XLS-R layer's output to a small classifier with learned layer weights; it is the Arena's best
+average EER. <b>Nes2Net</b> (Liu et al. 2025) is a nested Res2Net back end that works on the full 1,024-d features without a dimensionality-reduction layer and reports
+an 87% reduction in back-end computation relative to its baselines. Both are close relatives of the layer-weighted pooling of Chapter 16 and MHFA of
+Chapter 18.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · w2v-BERT 2.0">
+  <div class="qitem" data-answer="2">
+    <div class="qq">How many stacked fbank frames does w2v-BERT 2.0 see for 64,600 samples at 16 kHz?</div>
+    <div class="opts"><div class="opt">402</div><div class="opt">404</div><div class="opt">201: 1 + ⌊(64,600 − 400)/160⌋ = 402 frames at 10 ms, stacked in pairs</div><div class="opt">100</div></div>
+    <div class="expl"><b>Answer.</b> The same 201 frames as XLS-R, so back ends built for XLS-R's (T, D) interface plug in unchanged (with D = 1024 for both).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Which part of a w2v-BERT 2.0 layer has the most parameters?</div>
+    <div class="opts"><div class="opt">The two feed-forward modules: 2 × 8.4M of 24.2M</div><div class="opt">Attention</div><div class="opt">The depthwise convolution</div><div class="opt">LayerNorms</div></div>
+    <div class="expl"><b>Answer.</b> The depthwise conv itself is only 1024 × 31 = 31,744 weights; the conv module's cost is its pointwise layers (3.1M).</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why might a filterbank-input encoder lose evidence that a waveform-input encoder keeps?</div>
+    <div class="opts"><div class="opt">Filterbanks are lower resolution in time</div><div class="opt">It has fewer layers</div><div class="opt">It cannot see above 4 kHz</div><div class="opt">The log power spectrum discards phase, and mel spacing averages the high band into few channels; a waveform encoder can learn its own filters for both</div></div>
+    <div class="expl"><b>Answer.</b> Both run at 20 ms per output frame; the 80 mel bins still reach 8 kHz but coarsely.</div>
+  </div>
+</div>
+
+<h2>25.4 · Training less: LoRA and wavelet prompts</h2>
+
+<h3>LoRA</h3>
+<p>Fine-tuning changes a pretrained weight W (d<sub>in</sub>, d<sub>out</sub>) by ΔW. LoRA restricts ΔW to rank r:</p>
+<div class="mathblock">
+y = xW + (α/r) · x A B,&nbsp;&nbsp; A (d<sub>in</sub>, r), B (r, d<sub>out</sub>), B initialised to 0
+<span class="lbl">x (B, T, d_in) → xA (B, T, r) → xAB (B, T, d_out). r(d_in + d_out) trainable numbers instead of d_in·d_out (vdd/models.py: lora_linear)</span>
+</div>
+<p>With B = 0 the model starts exactly at the pretrained function (asserted). For query and value projections (1024 × 1024) in all 24 layers at r = 8:
+24 × 2 × 8 × 2,048 = 786,432 trainable parameters, 0.25% of XLS-R 300M. After training, AB can be merged into W, so inference costs nothing extra. The
+scaling α/r keeps the update's size roughly independent of r when you change r.</p>
+
+<h3>Prompt tuning and Wavelet Prompt Tuning</h3>
+<p>Prompt tuning leaves every weight frozen and prepends n<sub>p</sub> learned vectors to the sequence at each layer: (T, D) becomes (n<sub>p</sub> + T, D); attention
+lets every frame read them, and they are dropped again before pooling. <b>Wavelet Prompt Tuning</b> (WPT) adds a second set of n<sub>w</sub> vectors per layer that pass
+through a Haar discrete wavelet transform along the feature axis before use: each vector q (D) becomes approximation and detail halves
+a = (q<sub>2i</sub> + q<sub>2i+1</sub>)/√2 and d = (q<sub>2i</sub> − q<sub>2i+1</sub>)/√2, an orthonormal split (energy is preserved; asserted), which gives the prompts a
+built-in coarse/fine structure.</p>
+
+<div class="example">
+<span class="t">Worked example: WPT in the 2026 Arabic challenge</span>
+<div class="step"><div class="i">1</div><div>UZH-CL froze w2v-BERT 2.0 and trained n<sub>p</sub> = 6 standard and n<sub>w</sub> = 4 wavelet prompts per layer, plus small cross-layer modules, updating under 1% of parameters.</div></div>
+<div class="step"><div class="i">2</div><div>Prompt vectors alone: 24 × (6 + 4) × 1,024 = 245,760 numbers, 0.042% of the encoder (<code>wpt_params</code>).</div></div>
+<div class="step"><div class="i">3</div><div>Result on the ArA-DF challenge: 1.96% EER on Track 1 (6th place) and 1.04% on Track 2 (3rd), relative EER reductions of 87% and 96% against the baseline the authors compare with. A frozen encoder with under 1% of its parameters trained is competitive in a challenge where most teams fine-tune, at least when the encoder's pre-training covers the language.</div></div>
+</div>
+
+<div class="box gotcha">
+<span class="t">What "under 1%" hides</span>
+<p style="margin-bottom:0">Parameter-efficient methods save optimizer memory and storage, not forward compute: the frozen encoder still runs in full on every clip, and
+backpropagation still passes through it to reach the prompts in early layers. They also reduce overfitting to small in-domain sets, which may matter more than the
+memory saving for detection.</p>
+</div>
+
+<h2>25.5 · From "is it fake?" to "who made it?"</h2>
+
+<p>Source attribution assigns a fake to its generator, and should also say "none of the known ones". Softmax over C generators learns separable classes but not
+compact ones. <b>Additive angular margin softmax</b> (AAM, ArcFace) normalises embeddings e and class weights w<sub>j</sub>, uses logits s·cos θ<sub>j</sub>, and adds a
+margin m to the target class's angle:</p>
+<div class="mathblock">
+L = −log [ e<sup>s cos(θ<sub>y</sub> + m)</sup> / ( e<sup>s cos(θ<sub>y</sub> + m)</sup> + Σ<sub>j≠y</sub> e<sup>s cos θ<sub>j</sub></sup> ) ]
+<span class="lbl">emb (B, D) normalised, W (D, C) normalised → cos (B, C). Typical s = 30, m = 0.2 (vdd/models.py: aam_softmax_loss; the margin raises the loss, asserted)</span>
+</div>
+<p>Each class must win by an angle m, so embeddings of one generator cluster tightly. A new generator can then be enrolled from a few examples by averaging their
+embeddings into a centroid, and a test clip is assigned to the nearest centroid by cosine similarity (<code>nearest_centroid</code>), with a similarity threshold for
+"unknown".</p>
+
+<p>Kumar et al. (Interspeech 2026, from the abstract) fine-tune WavLM-Large with LoRA under a conditional AAM plus centre loss and report 0.49% EER and 0.09 minDCF
+on ASVspoof 5 with about 99% source attribution, enrolling new generators from 12-sample centroids, on MLAAD v9 split by generator launch year so that test
+generators are newer than training ones. The temporal split is the right protocol; whether attribution survives telephone channels is not reported.</p>
+
+<div class="quiz" data-title="Checkpoint 3 · efficient tuning and attribution">
+  <div class="qitem" data-answer="1">
+    <div class="qq">Why is LoRA's B initialised to zero rather than A?</div>
+    <div class="opts"><div class="opt">To save memory</div><div class="opt">Either zero makes ΔW = AB = 0 at the start; zeroing B and randomising A also keeps the gradient with respect to B nonzero, so training can begin</div><div class="opt">B is larger</div><div class="opt">It is not; both are random</div></div>
+    <div class="expl"><b>Answer.</b> If both were zero, both gradients would be zero (each is multiplied by the other). One must be random.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">A prompt-tuned encoder prepends 10 vectors at every layer to T = 201 frames. What happens to the attention cost and what must the pooler do?</div>
+    <div class="opts"><div class="opt">Nothing changes</div><div class="opt">Cost halves</div><div class="opt">Attention becomes (211 × 211) instead of (201 × 201), about 10% more; the pooler must drop the 10 prompt positions (or use them deliberately) before pooling frames</div><div class="opt">The model must be retrained from scratch</div></div>
+    <div class="expl"><b>Answer.</b> Track which positions are prompts as an explicit index range; mixing them into a mean over frames silently changes the pooled statistic.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why split attribution data by generator launch year?</div>
+    <div class="opts"><div class="opt">So that test generators are newer than any seen in training, which is the situation a deployed system faces</div><div class="opt">To balance classes</div><div class="opt">To reduce the dataset size</div><div class="opt">Because older generators are better</div></div>
+    <div class="expl"><b>Answer.</b> A random split mixes clips of the same generator across train and test, and measures memorisation.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>EER measures ranking; deployments live at one threshold. Report FPR, FNR and accuracy at the shipped threshold, calibration (Cllr, ECE), and intervals over speakers and generators.</li>
+<li>Pooled minus average EER measures score drift across conditions.</li>
+<li>w2v-BERT 2.0: fbank (402, 80) → stacked (201, 160) → 24 Conformer layers (201, 1024), 580,493,120 parameters.</li>
+<li>LoRA: r(d<sub>in</sub> + d<sub>out</sub>) per matrix, mergeable. WPT: tens of thousands of numbers per layer, no change to weights. Neither saves forward compute.</li>
+<li>Attribution is metric learning: angular margins, centroids, an "unknown" threshold, and temporal splits.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">25.1</span><span class="ti">Fixed-threshold report</span><span class="lvl">essential</span></div>
+<div class="eb"><p>For any detector you trained, compute <code>fixed_threshold_report</code> at threshold 0 on raw scores and on calibrated LLRs (calibration fitted on a development set),
+on an in-domain and an out-of-domain test set. Report all four, with bootstrap intervals over speakers.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Calibration fitted in-domain helps in-domain the most; out of domain the calibrated threshold drifts, which shows as an FPR/FNR imbalance. Recalibrating on a small
+labelled sample of the target domain (a few hundred clips) often recovers most of the gap.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">25.2</span><span class="ti">Count w2v-BERT 2.0 by hand</span><span class="lvl">derivation</span></div>
+<div class="eb"><p>Using the configuration in §25.3, derive 24,180,288 parameters per layer. Then check with the released model: <code>sum(p.numel() for p in Wav2Vec2BertModel.from_pretrained("facebook/w2v-bert-2.0").parameters())</code>.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>FFN: LN 2,048 + Linear(1024, 4096) 4,198,400 + Linear(4096, 1024) 4,195,328 = 8,395,776, twice. Attention: LN 2,048 + 4 × 1,049,600 + 73 × 64 relative-key embedding = 4,205,120.
+Conv module: LN 2,048 + pointwise 2,097,152 + depthwise 31,744 + LN 2,048 + pointwise 1,048,576 = 3,181,568. Final LN 2,048. Total 24,180,288.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">25.3</span><span class="ti">LoRA rank sweep</span><span class="lvl">experiment</span></div>
+<div class="eb"><p>Fine-tune XLS-R with LoRA at r ∈ {2, 8, 32} on q and v, then on q, k, v, o and the FFN. Tabulate trainable parameters, peak GPU memory, and EER on In-the-Wild.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Parameter counts scale linearly with r; memory is dominated by activations, not parameters, so it barely moves. Results usually saturate at small r; adding the FFN matters
+more than raising r.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">25.4</span><span class="ti">Open-set attribution</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Train embeddings with <code>aam_softmax_loss</code> on 10 generators, hold out 3 more. Enrol held-out generators from 12 clips each with <code>nearest_centroid</code>, and add a cosine threshold
+for "unknown". Report closed-set accuracy, and the fraction of a 14th, never-enrolled generator labelled "unknown".</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Enrolment from few clips works if the embedding space is compact (larger m helps up to a point). Rejection of truly unknown generators is the hard part and needs its threshold
+calibrated on generators that were held out from training, not on training ones.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>A. Dowerah et al., "Speech DF Arena", <a href="https://arxiv.org/abs/2509.02859">arXiv:2509.02859</a>.</li>
+<li>S. Selvarajan, P. Verma and S. Singh, ARCAS technical report on the Podonos leaderboard, <a href="https://arxiv.org/abs/2611.27215">arXiv:2611.27215</a> (vendor-authored).</li>
+<li>VoxENES benchmark, <a href="https://arxiv.org/abs/2607.11706">arXiv:2607.11706</a>.</li>
+<li>Seamless Communication, "Seamless: multilingual expressive and streaming speech translation", <a href="https://arxiv.org/abs/2312.05187">arXiv:2312.05187</a> (w2v-BERT 2.0); <a href="https://huggingface.co/facebook/w2v-bert-2.0">huggingface.co/facebook/w2v-bert-2.0</a>.</li>
+<li>UZH-CL system for the ArA-DF 2026 challenge (Wavelet Prompt Tuning), <a href="https://arxiv.org/abs/2610.08844">arXiv:2610.08844</a>.</li>
+<li>Q. Zhang et al., "Audio deepfake detection with self-supervised XLS-R and SLS classifier", ACM MM 2024 · T. Liu et al., "Nes2Net", <a href="https://arxiv.org/abs/2504.05657">arXiv:2504.05657</a>.</li>
+<li>E. Hu et al., "LoRA: low-rank adaptation of large language models", ICLR 2022 · J. Deng et al., "ArcFace: additive angular margin loss", CVPR 2019.</li>
+<li>Kumar et al., "Who synthesized this?", Interspeech 2026 (abstract) · Pellav3 model card, <a href="https://huggingface.co/SpeechAntiSpoofingBenchmarks/Pellav3">huggingface.co/SpeechAntiSpoofingBenchmarks/Pellav3</a>.</li>
+<li>Reference code: <code>vdd/metrics.py</code> (fixed_threshold_report, bootstrap_ci, eer_ci_parametric, expected_calibration_error), <code>vdd/models.py</code> (w2v_bert2_params, lora_linear, wpt_params, haar_dwt_rows, aam_softmax_loss, nearest_centroid), <code>vdd/dsp.py</code> (kaldi_fbank_stacked) · tests: test_ch25_*.</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("25");</script>
+</body>
+</html>

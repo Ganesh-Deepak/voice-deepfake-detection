@@ -268,3 +268,68 @@ def mamba_block_params(d: int, expand: int = 2, d_state: int = 16, d_conv: int =
     parts["total"] = sum(parts.values())
     parts["dt_rank"] = r
     return parts
+
+
+# ------------------------------------------------ Ch 25: 2026 front ends and parameter-efficient tuning
+
+def w2v_bert2_params(d: int = 1024, n_layers: int = 24, d_ff: int = 4096, kernel: int = 31,
+                     n_heads: int = 16, left: int = 64, right: int = 8, in_dim: int = 160) -> dict:
+    """w2v-BERT 2.0 encoder as in Hugging Face Wav2Vec2BertModel (config facebook/w2v-bert-2.0):
+    feature projection LN(160) + Linear(160, d); 24 Conformer layers, each
+      FFN1, FFN2: LN + Linear(d, 4d) + Linear(4d, d)
+      MHSA: LN + q, k, v, out Linear(d, d) with bias + relative_key distance embedding
+            ((left + right + 1) offsets x head_size)
+      conv: LN + pointwise d->2d (no bias) + GLU + depthwise k (no bias) + LN + pointwise d->d (no bias)
+      final LN
+    plus the masked-frame embedding (d,). No conv feature encoder: input is fbank."""
+    hs = d // n_heads
+    ffn = 2 * d + linear_params(d, d_ff) + linear_params(d_ff, d)
+    attn = 2 * d + 4 * linear_params(d, d) + (left + right + 1) * hs
+    conv = 2 * d + d * 2 * d + d * kernel + 2 * d + d * d
+    layer = 2 * ffn + attn + conv + 2 * d
+    proj = 2 * in_dim + linear_params(in_dim, d)
+    total = proj + n_layers * layer + d
+    return {"per_layer": layer, "ffn": ffn, "attn": attn, "conv": conv, "projection": proj, "total": total}
+
+
+def lora_linear(x: np.ndarray, W: np.ndarray, A: np.ndarray, B: np.ndarray, alpha: float) -> np.ndarray:
+    """LoRA: y = x W + (alpha/r) · x A B with W (d_in, d_out) frozen, A (d_in, r), B (r, d_out).
+    B starts at zero, so training starts exactly at the pre-trained function."""
+    r = A.shape[1]
+    return x @ W + (alpha / r) * (x @ A) @ B
+
+
+def lora_params(d_in: int, d_out: int, r: int) -> int:
+    return r * (d_in + d_out)
+
+
+def wpt_params(d: int = 1024, n_layers: int = 24, n_prompt: int = 6, n_wavelet: int = 4) -> int:
+    """Prompt vectors only of Wavelet Prompt Tuning as described by UZH-CL (ArA-DF 2026):
+    per layer np = 6 standard prompts and nw = 4 trainable vectors that a Haar DWT turns into
+    wavelet prompts. The cross-layer modules they also train are not counted here."""
+    return n_layers * (n_prompt + n_wavelet) * d
+
+
+def haar_dwt_rows(Q: np.ndarray):
+    """One-level Haar transform along the feature axis of each prompt vector: (n, d) -> A, D (n, d/2)."""
+    return (Q[:, 0::2] + Q[:, 1::2]) / np.sqrt(2), (Q[:, 0::2] - Q[:, 1::2]) / np.sqrt(2)
+
+
+def aam_softmax_loss(emb: np.ndarray, W: np.ndarray, y: np.ndarray, m: float = 0.2, s: float = 30.0) -> float:
+    """Additive angular margin softmax (ArcFace): logits s·cos(θ_j), with the target class's angle
+    increased by m. emb (B, D), W (D, C) class centres, y (B,) ints."""
+    e = emb / np.linalg.norm(emb, axis=1, keepdims=True)
+    w = W / np.linalg.norm(W, axis=0, keepdims=True)
+    cos = np.clip(e @ w, -1 + 1e-7, 1 - 1e-7)                       # (B, C)
+    idx = np.arange(len(y))
+    logits = s * cos
+    logits[idx, y] = s * np.cos(np.arccos(cos[idx, y]) + m)
+    logp = logits - np.log(np.exp(logits - logits.max(1, keepdims=True)).sum(1, keepdims=True)) - logits.max(1, keepdims=True)
+    return float(-logp[idx, y].mean())
+
+
+def nearest_centroid(emb: np.ndarray, centroids: np.ndarray) -> np.ndarray:
+    """Few-shot source attribution: cosine nearest class centroid. emb (B, D), centroids (C, D)."""
+    e = emb / np.linalg.norm(emb, axis=1, keepdims=True)
+    c = centroids / np.linalg.norm(centroids, axis=1, keepdims=True)
+    return np.argmax(e @ c.T, axis=1)

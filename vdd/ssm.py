@@ -167,3 +167,14 @@ def gated_delta_recurrent(q, k, v, alpha, beta):
 def ssm_state_bytes(d_inner: int, d_state: int, bytes_per: int = 4) -> int:
     """Recurrent inference memory of one Mamba layer: h (d_inner, d_state), independent of T."""
     return d_inner * d_state * bytes_per
+
+
+# ------------------------------------------------ Ch 24: streaming, one frame at a time
+
+def mamba_stream_step(h: np.ndarray, x_t: np.ndarray, delta_t: np.ndarray, A: np.ndarray,
+                      B_t: np.ndarray, C_t: np.ndarray, Dskip: np.ndarray):
+    """One causal Mamba step with the state passed in and out explicitly.
+    h (D, N) previous state, x_t (D,), delta_t (D,), A (D, N), B_t, C_t (N,).
+    Returns (y_t (D,), h_new (D, N)). Memory is O(D·N) whatever the call length."""
+    h_new = np.exp(delta_t[:, None] * A) * h + delta_t[:, None] * B_t[None, :] * x_t[:, None]
+    return h_new @ C_t + Dskip * x_t, h_new

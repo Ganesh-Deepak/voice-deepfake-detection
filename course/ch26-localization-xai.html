@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 26 — Partial Spoofs, Localisation and Explanations</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>26 · Partial Spoofs, Localisation and Explanations</h1>
+<p class="lead">A speech editor changes one word ("transfer <i>two</i> thousand" becomes "transfer <i>twenty</i> thousand") and leaves the rest of the recording genuine.
+An utterance-level detector averages over 95% real audio and passes it. This chapter moves the decision to the frame: how partial spoofs are made, how frame labels
+are defined and resampled, how frame scores become segment decisions, which metric to report, and how to train with synthetic splices. It ends with explanations:
+methods that say <i>where</i> and <i>in which band</i> the evidence lies, and the test every explanation must pass before anyone relies on it.</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch04-stft.html">Ch&nbsp;04</a> &mdash; frames and hops<br><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; EER and F1<br><a href="ch16-ssl-frontend.html">Ch&nbsp;16</a> &mdash; frame-level hidden states<br><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; partial spoofs introduced<br><a href="ch25-frontends-peft-eval.html">Ch&nbsp;25</a> &mdash; fixed-threshold metrics<div class="sep"></div><span class="k">Leads to</span><a href="ch27-provenance-regulation.html">Ch&nbsp;27</a> &mdash; proving where audio came from<div class="sep"></div><span class="k">Why this chapter</span>The most damaging edits are the smallest ones, and a forensic answer needs a time stamp, not a probability.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in five sentences</span>
+<p style="margin-bottom:0">Partial spoofs insert, substitute or delete short segments; neural speech editors (VoiceCraft, SSR-Speech) make the joins nearly seamless, so
+the evidence is local and the rest of the clip is genuine. A localiser keeps the time axis that utterance detectors pool away: SSL hidden states
+(T, D) at 20 ms become per-frame logits (T,), and labels defined at 20 ms must be resampled to the model's grid with an explicit rule (a 160 ms frame is fake if any 20 ms
+frame in it is). The metric is the F1 of the manipulated class over frames (Fake-F1), because fake frames are rare and accuracy would reward predicting "all real";
+utterance decisions should pool with a max or a top-k mean, not a mean, since a 10% edit is diluted ten-fold by averaging. Training data come from cross-segment mixing:
+paste a segment of fake audio into real audio with a short crossfade and generate the frame mask from the paste position. Explanations (occlusion, sub-band ablation,
+gradients) are hypotheses about the model; only those whose removal of the highlighted evidence actually changes the score (faithfulness) should be shown to a user.</p>
+</div>
+
+<h2>26.1 · What a partial spoof is</h2>
+
+<ul>
+<li><b>Substitution</b>: a word or phrase is replaced with synthetic speech in the speaker's voice. The duration may change.</li>
+<li><b>Insertion</b>: new synthetic words are added.</li>
+<li><b>Deletion</b>: genuine words are removed and the gap is re-synthesised or simply spliced, leaving only a join.</li>
+</ul>
+<p>Early partial-spoof datasets (PartialSpoof, built from ASVspoof 2019 LA) concatenated segments, which left discontinuities in level, room tone and phase at the joins.
+Neural editors instead infill: given the transcript change and the surrounding audio, a codec language model (VoiceCraft) or a related model (SSR-Speech) generates the new
+segment conditioned on both sides, so the joins are smooth and the speaker, room and channel match. PartialEdit (2026) builds its evaluation from exactly these two editors:
+E1 is VoiceCraft and E2 is SSR-Speech, the harder of the two.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>edit type (PartialEdit)</th><th class="num">WavLM-Large: EER / Fake-F1</th><th class="num">XLS-R: EER / Fake-F1</th></tr></thead>
+<tbody>
+<tr><td>substitution</td><td class="num">2.06% / 96.42</td><td class="num">2.33% / 95.76</td></tr>
+<tr><td>deletion (hardest)</td><td class="num">4.81% / 87.21</td><td class="num">6.39% / 84.01</td></tr>
+<tr><td>overall Fake-F1</td><td class="num">≈ 96.15</td><td class="num">≈ 95.45</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">From the PartialEdit paper: frame-level localisation model on WavLM-Large or XLS-R with S3PRL-style weighted layer sums, 20 ms labels evaluated on a 160 ms
+grid, cross-segment mixing at ratio 0.2, Adam at 1e-5, batch 32, 50 epochs, mean of 3 seeds.</p>
+
+<p>Deletion is hardest for a reason worth understanding: after a deletion there is no synthetic segment at all, or only a very short re-synthesised bridge. The evidence is
+a single join, a few frames wide, and on a coarse grid it occupies a fraction of one frame.</p>
+
+<h2>26.2 · Frames, labels and grids</h2>
+
+<p>A localiser is the utterance pipeline without the pooling:</p>
+<pre><code>wave      (B, 64600)
+SSL       (L+1, B, 201, 1024)      # 20 ms frames
+mix       (B, 201, 1024)           # learned softmax weights over layers (Ch 16)
+head      (B, 201, 1)  -> (B, 201) # per-frame logit, positive = manipulated
+labels    (B, 201) at 20 ms        # 1 = manipulated, from the edit's time stamps
+loss      BCE over all frames, often weighted: fake frames are a minority</code></pre>
+
+<p>Labels are defined in time, models emit on grids. Evaluations often resample both to a coarser grid (160 ms in PartialEdit, a range from 20 to 640 ms in PartialSpoof)
+so that slightly misaligned boundaries are not punished. The conversion must be stated:</p>
+
+<div class="example">
+<span class="t">Worked example: 20 ms labels on a 160 ms grid</span>
+<div class="step"><div class="i">1</div><div>A 4 s clip has 200 frames of 20 ms. An edit spans 1.80–2.20 s: frames 90 to 109 are fake (20 frames).</div></div>
+<div class="step"><div class="i">2</div><div>A 160 ms frame holds 8 fine frames; 200 fine frames make 25 coarse ones. Coarse frame k covers fine frames 8k … 8k + 7.</div></div>
+<div class="step"><div class="i">3</div><div>Rule "any": coarse frames 11 (fine 88–95), 12 (96–103) and 13 (104–111) contain fake frames, so they are fake (<code>labels_to_grid</code>); the labelled fake time grows from 0.40 s to 0.48 s. Rule "majority" gives the same three here (frames 11 and 13 each hold 6 of 8 fake fine frames), but for a 100 ms edit "majority" can leave part of it unlabelled while "any" can triple its labelled duration (Exercise 26.1). The rule must be identical for prediction and reference.</div></div>
+</div>
+
+<h3>Fake-F1</h3>
+<p>Fake frames are few, so frame accuracy is useless (predict "all real" and get 98%). The standard metric is F1 of the manipulated class:</p>
+<div class="mathblock">
+Fake-F1 = 2TP / (2TP + FP + FN), &nbsp; counted over frames on the common grid
+<span class="lbl">vdd/metrics.py: segment_f1. Truth {11, 12, 13}, prediction {12, 13, 20}: TP 2, FP 1, FN 1, F1 = 4/6 = 0.667</span>
+</div>
+<p>Frame-level EER (ranking frames by score) is also reported. Neither says whether the predicted region is one contiguous segment with the right boundaries; for forensic
+use, report boundary error in milliseconds as well.</p>
+
+<h3>From frames to an utterance decision</h3>
+<div class="example">
+<span class="t">Worked example: mean pooling dilutes a short edit</span>
+<p>A clip with 10% edited frames. Frame logits (positive = fake): +4 on the edited frames, −3 elsewhere.</p>
+<div class="step"><div class="i">1</div><div>Mean: 0.1 × 4 + 0.9 × (−3) = −2.3. The utterance is called real.</div></div>
+<div class="step"><div class="i">2</div><div>Max: +4. Called fake, but one spurious frame anywhere also flips a real clip: max pooling raises false alarms on long genuine recordings, since the chance of one high-scoring frame grows with length.</div></div>
+<div class="step"><div class="i">3</div><div>Top-k mean with k equal to the shortest edit you need to catch (e.g. 10 frames = 200 ms): averages over enough frames to suppress isolated spikes while not diluting the edit. The threshold must be calibrated for the clip lengths you will see.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 1 · localisation">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A 4 s clip with a single 200 ms substitution: what fraction of 20 ms frames are fake, and what accuracy does "predict all real" get?</div>
+    <div class="opts"><div class="opt">20%, 80%</div><div class="opt">10%, 90%</div><div class="opt">5% (10 of 200), 95%</div><div class="opt">1%, 99%</div></div>
+    <div class="expl"><b>Answer.</b> Hence F1 of the fake class, which is 0 for the "all real" predictor.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why is deletion harder to localise than substitution?</div>
+    <div class="opts"><div class="opt">There is little or no synthetic audio, only a join a few frames wide, which may occupy part of one coarse frame</div><div class="opt">Deletions are always longer</div><div class="opt">Deleted words are louder</div><div class="opt">The labels are random</div></div>
+    <div class="expl"><b>Answer.</b> PartialEdit's lowest Fake-F1 is on deletions for both encoders.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why should the label-to-grid rule be the same for references and predictions?</div>
+    <div class="opts"><div class="opt">To save memory</div><div class="opt">Because F1 requires it mathematically</div><div class="opt">It doesn't matter</div><div class="opt">"Any" expands short regions and "majority" can erase them; applying different rules to the two sides creates systematic FP or FN at every boundary</div></div>
+    <div class="expl"><b>Answer.</b> State the rule and the grid with every reported number.</div>
+  </div>
+</div>
+
+<h2>26.3 · Training data: cross-segment mixing</h2>
+
+<p>Labelled partial spoofs are scarce. Cross-segment mixing manufactures them from any pair of real and fake utterances: choose a segment length (a ratio of the clip, 0.2 in
+PartialEdit), choose a position on the frame grid, replace that segment of the real clip with the same span of the fake clip, and set the mask for exactly those frames.</p>
+
+<pre><code>from vdd.augment import cross_segment_mix
+y, mask = cross_segment_mix(real, fake, rng, ratio=0.2, frame=320)   # 64,000 samples -> mask (200,)
+# 0.2 x 64,000 = 12,800 samples = 40 frames of 20 ms marked True; a raised-cosine crossfade of 80
+# samples (5 ms) at each joint keeps the model from learning "a click means fake"</code></pre>
+
+<div class="box gotcha">
+<span class="t">Splices teach joins unless you stop them</span>
+<p style="margin-bottom:0">A hard cut leaves a discontinuity that is trivially detectable and absent from neural edits, so the model learns to find cuts. Three
+defences: crossfade the joint; also splice <i>real into real</i> (from another recording of the same speaker) with an all-zero mask, so a join alone is not evidence; and
+match loudness of the two sources first (Chapter 24). Evaluate on neural edits, never only on your own splices.</p>
+</div>
+
+<h2>26.4 · Explanations, and how to test them</h2>
+
+<p>A score of 0.97 tells an analyst nothing to check. Three families of explanation, all computed from the model you have:</p>
+
+<ul>
+<li><b>Occlusion in time</b>: replace one window (say 200 ms) with silence or with the same span from a reference genuine clip, rescore, and record the change. Repeat across
+the clip. The resulting curve shows which spans the score depends on, at the cost of one forward pass per position.</li>
+<li><b>Sub-band ablation</b>: band-stop the input (e.g. 0–1, 1–2, 2–4, 4–8 kHz with zero-phase filters, Chapter 24) and rescore. A detector whose fake score collapses when
+4–8 kHz is removed is relying on high-band artifacts, which a telephone channel will remove anyway (Chapter 24). This is the cheapest robustness audit available.</li>
+<li><b>Gradients</b> (saliency, integrated gradients, Grad-CAM on spectrogram front ends): one backward pass gives a sensitivity map. Cheap, but known to look plausible even
+for randomised models (Adebayo et al. 2018), so they require the test below.</li>
+</ul>
+
+<div class="mathblock">
+deletion faithfulness: remove the top-k% of evidence the explanation ranks highest; the score should fall faster than when removing k% at random
+<span class="lbl">a curve of score versus k for both; the area between them measures faithfulness. An explanation that fails this test describes the explainer, not the model.</span>
+</div>
+
+<div class="box gotcha">
+<span class="t">Unverified claims to avoid repeating</span>
+<p style="margin-bottom:0">2026 summaries circulate specific numbers for reinforcement-learning fine-tuned explainers and diffusion-based segment localisers. We could not
+trace them to peer-reviewed results or released code, so this course does not quote them (see <code>docs/GAP-ANALYSIS-REVIEW.md</code>). The methods above need no trust:
+they are a few lines of code each and are checked by the deletion test.</p>
+</div>
+
+<div class="quiz" data-title="Checkpoint 2 · training and explanations">
+  <div class="qitem" data-answer="1">
+    <div class="qq">Why also splice real audio into real audio with an all-zero mask?</div>
+    <div class="opts"><div class="opt">To balance the dataset size</div><div class="opt">So that the presence of a join is not, by itself, evidence of manipulation; the model must look at the content of the segment</div><div class="opt">To teach speaker recognition</div><div class="opt">It reduces training time</div></div>
+    <div class="expl"><b>Answer.</b> Same principle as the silence shortcut: make the shortcut equally present in both classes.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Removing 4–8 kHz changes a detector's EER on clean data from 2% to 30%. What does this predict for narrowband calls?</div>
+    <div class="opts"><div class="opt">Nothing</div><div class="opt">Better performance</div><div class="opt">Identical performance</div><div class="opt">Poor performance: telephony removes that band, so the detector has lost its main evidence (codecs then degrade what remains)</div></div>
+    <div class="expl"><b>Answer.</b> Sub-band ablation on clean data is a cheap proxy for one part of channel robustness.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A saliency map looks almost the same for a trained detector and for the same network with randomised weights. What follows?</div>
+    <div class="opts"><div class="opt">The map reflects the input and the architecture more than what the model learned, so it should not be presented as an explanation of the decision</div><div class="opt">The model is perfect</div><div class="opt">The randomised model is also a good detector</div><div class="opt">Saliency maps are always correct</div></div>
+    <div class="expl"><b>Answer.</b> This is the model-randomisation sanity check of Adebayo et al.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Partial spoofs need frame-level outputs (T,) on a stated grid with a stated label rule.</li>
+<li>Report Fake-F1 (and frame EER, and boundary error); pool to utterances with top-k, not mean.</li>
+<li>Train on cross-segment mixes with crossfades and real-into-real controls; test on neural edits.</li>
+<li>Explain with occlusion and sub-band ablation, and keep only explanations that pass a deletion test.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">26.1</span><span class="ti">Grid arithmetic</span><span class="lvl">essential</span></div>
+<div class="eb"><p>An edit spans 0.95–1.05 s (100 ms). Give its fake frames at 20 ms, then on a 160 ms grid with "any" and "majority". How much does each rule change the labelled duration?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>20 ms: frames 47.5–52.5, so with frames fake when they overlap the edit, 47 to 52 (6 frames; on a time-exact labelling 47 and 52 are half fake). On 160 ms: fine frames 47 and 48–52
+fall in coarse frames 5 (fine 40–47) and 6 (48–55). "Any": coarse 5 and 6, 320 ms of label for a 100 ms edit. "Majority": coarse 5 has 1 of 8 fake, 6 has 5 of 8: only 6, 160 ms.
+Short edits on coarse grids are either inflated or partly lost.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">26.2</span><span class="ti">Frame head on a frozen encoder</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Freeze WavLM-Large or XLS-R, learn layer weights and a Linear(1024, 1) per frame, train on cross-segment mixes from ASVspoof 2019 LA, and evaluate Fake-F1 on PartialSpoof at 160 ms.
+Then add the real-into-real control and compare.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Without the control, many false positives cluster at genuine pauses and breaths (natural discontinuities). With it, those fall, and Fake-F1 usually rises even though the training task looks harder.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">26.3</span><span class="ti">Sub-band ablation audit</span><span class="lvl">audit</span></div>
+<div class="eb"><p>For any detector, compute EER on a test set with each of 0–1, 1–2, 2–4 and 4–8 kHz removed (zero-phase band-stop), and with only 300–3400 Hz kept. Rank the bands by EER increase.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Many detectors trained on clean 16 kHz data lose most when 4–8 kHz is removed, consistent with their failures on telephony benchmarks. A detector trained with codec and band-limit
+augmentation shows a flatter profile.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">26.4</span><span class="ti">Deletion test for occlusion maps</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Compute 200 ms occlusion maps on 100 fake clips. Remove the top 10%, 20%, 30% of the clip ranked by the map, and the same amounts at random positions; plot mean score against amount removed.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>For an occlusion map the curves separate clearly, because occlusion measures the score change directly. Repeat with a gradient saliency map; if its curve is close to random, do not use it.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>PartialEdit: identifying partial deepfakes in the era of neural speech editing, <a href="https://arxiv.org/abs/2611.26903">arXiv:2611.26903</a>.</li>
+<li>L. Zhang et al., "The PartialSpoof database and countermeasures for the detection of short fake speech segments embedded in an utterance", <i>IEEE/ACM TASLP</i> 2023.</li>
+<li>P. Peng et al., "VoiceCraft: zero-shot speech editing and text-to-speech in the wild", ACL 2024 · "SSR-Speech" (zero-shot text-based speech editing and synthesis), 2024.</li>
+<li>J. Adebayo et al., "Sanity checks for saliency maps", NeurIPS 2018 · M. D. Zeiler and R. Fergus, "Visualizing and understanding convolutional networks" (occlusion), ECCV 2014.</li>
+<li>Reference code: <code>vdd/metrics.py</code> (labels_to_grid, segment_f1), <code>vdd/augment.py</code> (cross_segment_mix) · tests: test_ch26_localization, test_ch24_reverb_and_splices.</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("26");</script>
+</body>
+</html>

@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch 24 — Telephony, Codecs and Streaming Detection</title>
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem("tfs-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);if(localStorage.getItem("tfs-side")==="collapsed"&&matchMedia("(min-width:82.001rem)").matches)document.documentElement.classList.add("pre-collapsed");}catch(e){}})();</script>
+<link rel="stylesheet" href="assets/style.css?v=1">
+</head>
+<body>
+<main>
+
+<h1>24 · Telephony, Codecs and Streaming Detection</h1>
+<p class="lead">Everything so far scored a finished 4-second clip of clean 16 kHz audio. A contact centre receives something else:
+a live call, band-limited to 300–3400 Hz or 50–7000 Hz, squeezed through a speech codec at 8–64 kbit/s, often reverberant,
+with comfort noise in the pauses, and a decision needed while the caller is still talking. This chapter rebuilds the pipeline
+for that setting: what the channel removes, which preprocessing steps remove shortcuts rather than evidence, how window
+scores become a call-level decision with explicit state, and how to turn scores into "pass", "block" or "ask again".</p>
+
+<div class="mn orient"><span class="k">Builds on</span><a href="ch00-sampling.html">Ch&nbsp;00</a> &mdash; μ-law, sampling, levels<br><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; filters, convolution<br><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; LLRs, DCF, calibration<br><a href="ch20-ssm.html">Ch&nbsp;20</a> &mdash; recurrent state<br><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; RawBoost, codecs, shortcuts<div class="sep"></div><span class="k">Leads to</span><a href="ch25-frontends-peft-eval.html">Ch&nbsp;25</a> &mdash; how 2026 systems are evaluated at fixed thresholds<div class="sep"></div><span class="k">Why this chapter</span>Most real attacks arrive over a phone line. A detector that has only seen clean files is being tested on a different problem.</div>
+
+<div class="box intuition">
+<span class="t">The whole chapter in six sentences</span>
+<p style="margin-bottom:0">Narrowband telephony keeps 300–3400 Hz at 8 kHz (G.711 μ-law and A-law at 64 kbit/s, AMR-NB at 12.2, G.729 at 8,
+GSM-FR at 13) and wideband keeps 50–7000 Hz at 16 kHz (AMR-WB, EVS-WB), so the 4–8 kHz evidence of Chapters 6 and 8 is simply absent
+on most calls, and low-bit-rate codecs replace the waveform with a parametric model of it. Before scoring, remove what differs between
+recording pipelines rather than between voices: DC and sub-20 Hz rumble (a zero-phase 2nd-order Butterworth high-pass is −6 dB at 20 Hz
+and −0.01 dB at 100 Hz), absolute loudness (ITU-R BS.1770 integrated loudness, normalised to −23 LUFS) and silence. Reverberation is the
+single worst common degradation in Speech DF Arena's sensitivity study, and overlapping speech breaks some backends, so both belong in
+augmentation. On a stream, score windows (4 s every 2 s), convert scores to calibrated LLRs, and accumulate them with an explicit state:
+an EWMA for monitoring, or Wald's sequential test, which stops as soon as the cumulative LLR crosses ln((1 − α)/β) — but overlapping windows
+are correlated, and with correlation 0.8 a nominal 1% test erred about ten times more often in our simulation than with independent windows.
+Finally, decouple the model from the action: two thresholds give "block", "abstain" (step-up authentication) and "pass", trading
+abstentions for error rates you choose.</p>
+</div>
+
+<h2>24.1 · What the phone network does to a voice</h2>
+
+<p>A call reaches a detector through a chain: the caller's device, a speech codec, packet transport (RTP) with jitter buffers and
+packet-loss concealment, possibly transcoding at network borders, and a media fork from a session border controller (SBC) or a recording
+interface (SIPREC) that gives the detector a copy. Two families of codec dominate. The values below are the conditions of the
+Podonos benchmark's telephony tracks, which mirror what contact centres receive.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>track</th><th>sampling</th><th>band kept</th><th>codec</th><th class="num">bit rate</th><th>how it codes</th></tr></thead>
+<tbody>
+<tr><td rowspan="5">narrowband</td><td rowspan="5">8 kHz</td><td rowspan="5">300–3400 Hz</td><td>G.711 μ-law</td><td class="num">64 kbit/s</td><td>waveform: 8-bit companded samples (Ch 0)</td></tr>
+<tr><td>G.711 A-law</td><td class="num">64 kbit/s</td><td>waveform: 8-bit companded samples, European variant</td></tr>
+<tr><td>AMR-NB</td><td class="num">12.2 kbit/s</td><td>CELP: LPC envelope + codebook excitation, 20 ms frames</td></tr>
+<tr><td>G.729</td><td class="num">8 kbit/s</td><td>CS-ACELP, 10 ms frames</td></tr>
+<tr><td>GSM-FR</td><td class="num">13 kbit/s</td><td>RPE-LTP, 20 ms frames</td></tr>
+<tr><td rowspan="2">wideband</td><td rowspan="2">16 kHz</td><td rowspan="2">50–7000 Hz</td><td>EVS-WB</td><td class="num">24.4, 13.2 kbit/s</td><td>hybrid ACELP / MDCT (4G, 5G)</td></tr>
+<tr><td>AMR-WB</td><td class="num">23.85, 12.65 kbit/s</td><td>ACELP (HD voice)</td></tr>
+</tbody>
+</table>
+</div>
+<p class="tiny">Codec list, bit rates, sampling and band limits as documented for the Podonos telephony tracks (summarised in Selvarajan et al. 2026,
+§3.2); "how it codes" from the ITU-T and 3GPP specifications. No telephony results had been published for that benchmark at the time of writing.</p>
+
+<p>Bit budgets make the point. G.711 spends 8 bits on every one of 8,000 samples per second. AMR-NB at 12.2 kbit/s has 244 bits for a whole
+20 ms frame of 160 samples, 1.5 bits per sample: it transmits an LPC envelope (Chapter 7), a pitch lag and gains, and a codebook index for the
+excitation, and the decoder <i>synthesises</i> a waveform that matches the model rather than the original samples. A CELP-decoded call is itself
+a kind of vocoded speech. The difference between a fake and a real caller has to survive a step that regenerates both from a 1.5-bit-per-sample
+description.</p>
+
+<div class="example">
+<span class="t">Worked example: what the narrowband filter removes</span>
+<p>A 4th-order Butterworth band-pass for 300–3400 Hz at 8 kHz, applied forward and backward (zero phase, so gains in dB double):</p>
+<div class="step"><div class="i">1</div><div>Gain −6.02 dB exactly at 300 and 3400 Hz (the −3 dB points of the one-way filter), 0.00 dB at 1 kHz.</div></div>
+<div class="step"><div class="i">2</div><div>−29.8 dB at 200 Hz: most of a low male voice's fundamental is attenuated; pitch survives only through its harmonics (the "missing fundamental").</div></div>
+<div class="step"><div class="i">3</div><div>−79.3 dB at 3800 Hz, and nothing exists above 4 kHz after resampling to 8 kHz. Every artifact of §6.1 and §8.3 that lived at 4–8 kHz is gone (<code>test_ch24_telephony_preprocessing</code>).</div></div>
+</div>
+
+<h3>A-law, μ-law's European sibling</h3>
+<div class="mathblock">
+F(x) = sign(x) · A|x| / (1 + ln A) for |x| &lt; 1/A,&nbsp;&nbsp; sign(x) · (1 + ln(A|x|)) / (1 + ln A) otherwise,&nbsp;&nbsp; A = 87.6
+<span class="lbl">linear near zero, logarithmic above 1/A (vdd/dsp.py: a_law_encode, a_law_decode)</span>
+</div>
+<p>Measured on the 997 Hz sine of Chapter 0 at 0, −20 and −40 dBFS: A-law 38.5, 38.5 and 34.0 dB SQNR, μ-law 38.4, 37.5 and 33.7 dB.
+Both give roughly constant relative precision; A-law is slightly flatter at moderate levels. A detector trained on one law and tested on the
+other sees a slightly different low-level noise floor, one more reason to augment with both.</p>
+
+<div class="quiz" data-title="Checkpoint 1 · the channel">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A detector relies heavily on 5–7 kHz artifacts. On an AMR-WB call, which part of that evidence can survive?</div>
+    <div class="opts"><div class="opt">All of it</div><div class="opt">None: AMR-WB is narrowband</div><div class="opt">The 5–7 kHz band is inside AMR-WB's 50–7000 Hz range, but the codec re-synthesises it from a parametric model, so fine artifacts are unlikely to survive intact</div><div class="opt">Only the phase</div></div>
+    <div class="expl"><b>Answer.</b> Wideband codecs keep the band but not the waveform: ACELP and its high-band extension model the spectrum coarsely. Narrowband codecs remove the band altogether.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">How many bits does AMR-NB 12.2 kbit/s spend per 20 ms frame, and per sample?</div>
+    <div class="opts"><div class="opt">244 bits; about 1.5 bits per sample</div><div class="opt">160 bits; 1 bit per sample</div><div class="opt">1,280 bits; 8 bits per sample</div><div class="opt">12.2 bits per sample</div></div>
+    <div class="expl"><b>Answer.</b> 12,200 × 0.020 = 244 bits for 160 samples. 1,280 bits per frame is G.711 (64 kbit/s × 20 ms).</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why is a CELP-decoded genuine call a hard negative for a detector trained on clean audio?</div>
+    <div class="opts"><div class="opt">It is louder</div><div class="opt">It has no pitch</div><div class="opt">It contains silence</div><div class="opt">The decoder synthesises a waveform from an LPC envelope, pitch and codebook excitation, much as an old vocoder does, so it can carry "synthetic" traces although the speaker is real</div></div>
+    <div class="expl"><b>Answer.</b> Channel processing that resembles synthesis is exactly what a detector must learn to see through; it needs bona fide audio through the same codecs during training.</div>
+  </div>
+</div>
+
+<h2>24.2 · Preprocessing that removes shortcuts, not evidence</h2>
+
+<p>Chapter 9 showed one shortcut (silence). Two more are just as cheap to learn: <b>sub-audible content</b> (DC offsets and rumble below
+20 Hz differ between microphones and are absent from many generators' outputs) and <b>absolute loudness</b> (TTS output is often normalised to a
+studio level; phone recordings are not). Both can be removed before the model sees the audio.</p>
+
+<h3>A 20 Hz zero-phase high-pass</h3>
+<p>A 2nd-order Butterworth high-pass at 20 Hz, run forward and backward (<code>scipy.signal.sosfiltfilt</code>), has no phase distortion and doubled
+attenuation: −48.2 dB at 5 Hz, −24.6 dB at 10 Hz, −6.02 dB at 20 Hz, −0.22 dB at 50 Hz and −0.01 dB at 100 Hz. Speech, whose lowest fundamental is
+around 70–80 Hz, is untouched; DC and rumble are gone. Zero phase matters because a one-way IIR filter would shift low-frequency components in time
+differently from high ones, a small, systematic phase change that itself could become a cue.</p>
+
+<h3>Loudness, measured the way broadcasters do</h3>
+<p>Peak normalisation is fooled by a single click, and RMS overweights low frequencies, which the ear hears weakly. ITU-R BS.1770 defines
+<b>integrated loudness</b> in LUFS:</p>
+<ol>
+<li><b>K-weighting</b>: a high shelf of about +4 dB above ~1.7 kHz (the acoustic effect of the head) followed by a 2nd-order high-pass near 38 Hz.</li>
+<li>Mean square of the K-weighted signal in <b>400 ms blocks with 75% overlap</b>; each block's loudness is −0.691 + 10 log<sub>10</sub>(mean square).</li>
+<li><b>Gating</b>: drop blocks below −70 LUFS (absolute gate), then drop blocks more than 10 LU below the mean of the rest (relative gate), and average what remains.</li>
+</ol>
+<p>The constant −0.691 exists so that a full-scale 997 Hz sine reads −3.01 LUFS: its mean square is 0.5 (−3.01 dB) and the K-weighting adds +0.691 dB at
+997 Hz. Our implementation reproduces the ITU's published 48 kHz filter coefficients to every printed digit and reads −3.010 LUFS for that sine
+(<code>integrated_loudness</code>, asserted). Normalising every clip to −23 LUFS (the EBU R128 broadcast target) removes level as a cue; the gating keeps
+pauses from dragging the measurement down.</p>
+
+<div class="box gotcha">
+<span class="t">Short clips and gating</span>
+<p style="margin-bottom:0">A clip shorter than one 400 ms block has no gated blocks, so integrated loudness is undefined. Our function then falls back to the
+ungated mean square of the K-weighted signal. Whatever rule you choose, apply the identical rule to training and test audio, and to both classes.</p>
+</div>
+
+<div class="example">
+<span class="t">A published anti-shortcut pipeline (Pellav3, November 2026)</span>
+<p>The Pellav3 model card describes its input as: resample to 16 kHz mono, remove the mean, 20 Hz zero-phase 2nd-order Butterworth high-pass,
+BS.1770 loudness normalisation to −23 LUFS, zero-pad to 4 s windows, and on long audio average 4 s windows every 2 s. Each step removes a
+pipeline difference the model could otherwise learn. (The same card notes there is no paper and the training data are undisclosed: treat the
+pipeline as a good recipe, and the model's scores with the caution of Chapter 25.)</p>
+</div>
+
+<h2>24.3 · Reverberation, overlap and neural codecs</h2>
+
+<p>Speech DF Arena's sensitivity study added MUSAN music, noise and babble and simulated room impulse responses to the ASVspoof 2024 data.
+Reverberation degraded every system, by about 50% relative; the EERs of XLSR+SLS and TCM rose from 18.76% and 18.85% to 27.02% and 27.78%, and
+overlapping speech pushed TCM to 27.32% (Dowerah et al., Table 4). None of these degradations is exotic: they are what a speakerphone in a kitchen produces.</p>
+
+<p>A statistical room impulse response needs only one number. In Sabine's diffuse-field model the energy decays exponentially, so a tail of Gaussian
+noise with amplitude envelope e<sup>−3 ln(10) t / RT60</sup> falls by 60 dB in RT60 seconds. Schroeder's backward integration of h² gives the energy decay curve;
+fitting its −5 to −25 dB range and extrapolating to −60 dB recovers RT60 = 0.500 s from a synthetic 0.5 s response (<code>synthetic_rir</code>,
+<code>schroeder_rt60</code>). Measured or image-source responses are better for training; the synthetic one is enough to understand what the convolution does:
+it smears every frame into the next 0.5 s, filling pauses and blurring onsets.</p>
+
+<p><b>Neural codecs</b> are a separate case. ASVspoof 5's evaluation included EnCodec, MP3 and their combination as channel conditions, and its overview
+reports EnCodec and EnCodec+MP3 as the most challenging, ahead of narrowband 8 kHz codecs and then 16 kHz codecs. When the channel is itself a neural
+codec (Chapter 8), genuine speech acquires exactly the traces that codec-language-model fakes carry, so a detector must be trained with bona fide audio
+passed through the same codecs.</p>
+
+<div class="quiz" data-title="Checkpoint 2 · preprocessing and degradations">
+  <div class="qitem" data-answer="1">
+    <div class="qq">Why does BS.1770 subtract 0.691 dB?</div>
+    <div class="opts"><div class="opt">To correct for the window</div><div class="opt">So that a full-scale 997 Hz sine, whose K-weighting gain is +0.691 dB, reads −3.01 LUFS, the same as its unweighted mean square</div><div class="opt">To convert dB to LU</div><div class="opt">It is a gating constant</div></div>
+    <div class="expl"><b>Answer.</b> It is a calibration offset that cancels the filter's gain near 1 kHz.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">Why apply the 20 Hz high-pass forward and backward?</div>
+    <div class="opts"><div class="opt">To halve the cost</div><div class="opt">To make it causal</div><div class="opt">To make it an FIR filter</div><div class="opt">The result has zero phase, so low frequencies are not delayed relative to high ones; the price is doubled attenuation in dB and that it needs the whole signal (not streaming)</div></div>
+    <div class="expl"><b>Answer.</b> Forward-backward filtering is non-causal. On a live stream use a causal filter (and accept its small phase shift) or process with a short look-ahead buffer.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">A team normalises loudness only for spoofed training clips because "bona fide clips are already fine". What happens?</div>
+    <div class="opts"><div class="opt">The model can learn "exactly −23 LUFS means fake": normalisation applied to one class creates a shortcut instead of removing one</div><div class="opt">Nothing</div><div class="opt">EER improves on every test set</div><div class="opt">Training fails</div></div>
+    <div class="expl"><b>Answer.</b> Every preprocessing step must be identical for both classes and for training and test, or it becomes a label.</div>
+  </div>
+</div>
+
+<h2>24.4 · From window scores to a call decision</h2>
+
+<p>An SSL detector scores a fixed window. A call is scored as a sequence of windows; the standard choice is 4 s windows every 2 s, with the last window
+aligned to the end of the audio (<code>window_starts</code>: a 10 s clip gives windows at 0, 2, 4 and 6 s). Two quantities fix the user experience:</p>
+
+<div class="mathblock">
+latency to a decision after n windows = W + (n − 1)·h + c,&nbsp;&nbsp;&nbsp; RTF = compute time / audio time
+<span class="lbl">W window, h hop, c compute per window. 4 s windows, 2 s hop, 3 windows, 60 ms compute: 8.06 s (vdd/stream.py: decision_latency)</span>
+</div>
+
+<p>Window length dominates latency, not the GPU. A faster model only shortens c; a shorter window gives earlier decisions with less evidence each.
+Real-time factor must stay well below 1 with margin for bursts of calls.</p>
+
+<h3>Aggregating with explicit state</h3>
+<p>Each window gives a calibrated LLR ℓ<sub>k</sub> (Chapter 22; positive favours bona fide). Two aggregators, each a function from (state, new LLR) to new
+state:</p>
+<ul>
+<li><b>EWMA</b>: s<sub>k</sub> = (1 − a)s<sub>k−1</sub> + aℓ<sub>k</sub>. Tracks a call whose nature can change (a human hands over to a synthetic voice); a = 0.3 forgets
+half of the past in about two windows.</li>
+<li><b>Sequential probability ratio test (Wald)</b>: S<sub>k</sub> = S<sub>k−1</sub> + ℓ<sub>k</sub>. Stop and decide "fake" when S<sub>k</sub> ≤ ln(β/(1 − α)), "bona fide" when
+S<sub>k</sub> ≥ ln((1 − α)/β), otherwise keep listening. With α = β = 1% the thresholds are ±4.595.</li>
+</ul>
+
+<pre><code>from vdd.stream import sprt_thresholds, sprt_step
+a, b = sprt_thresholds(alpha=0.01, beta=0.01)      # (-4.595, +4.595)
+S, decision = 0.0, "continue"                      # explicit state: the cumulative LLR
+for llr in window_llrs:                            # one calibrated LLR per 4 s window
+    S, decision = sprt_step(S, llr, a, b)
+    if decision != "continue":
+        break                                      # "fake" or "bona" with ~1% error each, IF windows are independent</code></pre>
+
+<p>Summing LLRs is optimal only if the windows' evidence is independent. Overlapping windows share half their audio, and the same voice, channel and
+room run through the whole call, so their LLRs are correlated. A simulation makes the cost concrete: Gaussian window LLRs with mean −4.5 and standard
+deviation 3 (the exact LLR distribution of a d′ = 3 detector on fakes) and AR(1) correlation between successive windows. With independent windows the
+test errs on about 0.3% of fake calls; with correlation 0.8 on about 3%, ten times more, despite the nominal 1% (<code>test_ch24_streaming</code>). Remedies:
+discount each new LLR (multiply by 1 − ρ), use non-overlapping windows for the test, or calibrate the thresholds on whole calls rather than trusting
+Wald's formula.</p>
+
+<h3>State and causality in the model itself</h3>
+<p>A causal Mamba layer can process a call one frame at a time with a fixed (D, N) state (<code>mamba_stream_step</code> reproduces the offline scan exactly,
+step by step; with d<sub>inner</sub> = 288 and N = 16 in float32 the state is 288 × 16 × 4 = 18,432 bytes per layer, whatever the call length). Bidirectional mixers (Hydra, attention, XLS-R's own transformer) need the whole window, so streaming systems built
+on them are windowed, not truly incremental: the latency floor is the window length. A genuinely streaming SSL front end would need causal attention or a
+recurrent encoder, and none of the encoders in this course is pre-trained that way.</p>
+
+<h2>24.5 · Decisions: block, abstain, pass</h2>
+
+<p>The model estimates evidence; the business chooses actions. Two thresholds on the calibrated LLR give three zones: below t<sub>low</sub> block or alert,
+above t<sub>high</sub> pass, in between <b>abstain</b> and escalate (a one-time code, a knowledge question, a human agent). Choose t<sub>low</sub> so that at most a
+fraction F of genuine callers are blocked, and t<sub>high</sub> so that at most a fraction M of fakes pass:</p>
+
+<div class="example">
+<span class="t">Worked example: three zones for a d′ = 3 detector</span>
+<div class="step"><div class="i">1</div><div>Calibrated LLRs: bona fide N(4.5, 3²), fake N(−4.5, 3²) (the d′ = 3 model of Chapter 9). Targets: F = M = 1%.</div></div>
+<div class="step"><div class="i">2</div><div>t<sub>low</sub> = 1st percentile of bona fide LLRs = −2.53; t<sub>high</sub> = 99th percentile of fake LLRs = +2.63 (<code>abstention_thresholds</code>).</div></div>
+<div class="step"><div class="i">3</div><div>Cost: 25.5% of genuine calls and 24.4% of fake calls land in the abstain zone. With a single threshold the same detector has 6.7% EER; the two-threshold policy buys 1% error rates with a quarter of calls escalated. A better detector shrinks the middle zone, not the error targets.</div></div>
+</div>
+
+<div class="quiz" data-title="Checkpoint 3 · streaming decisions">
+  <div class="qitem" data-answer="2">
+    <div class="qq">A team replaces a 300 ms-compute model with a 30 ms one, keeping 4 s windows and 2 s hops. How much sooner does the first decision come?</div>
+    <div class="opts"><div class="opt">10× sooner</div><div class="opt">4 s sooner</div><div class="opt">270 ms sooner: latency is dominated by the 4 s window of audio that must arrive first</div><div class="opt">It does not change</div></div>
+    <div class="expl"><b>Answer.</b> W + c goes from 4.30 s to 4.03 s. To decide sooner, shorten the window or make an early decision on partial evidence.</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why can Wald's SPRT thresholds give more errors than α and β on overlapping windows?</div>
+    <div class="opts"><div class="opt">The cumulative sum treats correlated evidence as independent, so it reaches a threshold with less real evidence than it believes</div><div class="opt">Because the LLRs are uncalibrated by definition</div><div class="opt">Because the thresholds are symmetric</div><div class="opt">It cannot</div></div>
+    <div class="expl"><b>Answer.</b> Correlation inflates the apparent evidence; the simulation shows about 10× more errors at ρ = 0.8. Calibrated LLRs are assumed in both cases.</div>
+  </div>
+  <div class="qitem" data-answer="3">
+    <div class="qq">What does widening the abstain zone buy, and what does it cost?</div>
+    <div class="opts"><div class="opt">Lower EER at no cost</div><div class="opt">Faster decisions</div><div class="opt">Better calibration</div><div class="opt">Lower block and pass error rates at the cost of more calls sent to step-up verification or a human, which has its own cost and its own attack surface</div></div>
+    <div class="expl"><b>Answer.</b> The detector's discrimination is fixed; the zones only move errors into escalations. An attacker who can trigger escalation repeatedly may target the human channel instead.</div>
+  </div>
+</div>
+
+<h2>Mental model to keep</h2>
+<ul>
+<li>Phone channels keep 300–3400 Hz (NB) or 50–7000 Hz (WB) and CELP codecs re-synthesise speech at about 1.5 bits per sample. Train with the codecs you will meet, for both classes.</li>
+<li>Remove pipeline cues identically for all audio: DC and sub-20 Hz (zero-phase high-pass), loudness (BS.1770 to −23 LUFS), silence. Augment reverberation and overlap.</li>
+<li>Stream as windows → calibrated LLRs → explicit-state aggregation (EWMA or SPRT). Correlated windows break SPRT's nominal error rates.</li>
+<li>Separate inference from action: block / abstain / pass with thresholds chosen from target error rates.</li>
+</ul>
+
+<h2>Exercises</h2>
+
+<div class="exercise">
+<div class="eh"><span class="n">24.1</span><span class="ti">Build a telephony degradation chain</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Write a function that takes 16 kHz audio and returns a narrowband version: resample to 8 kHz, <code>telephony_bandpass(…, "nb")</code>, G.711 A-law or μ-law
+round trip, optional random packet loss (zero 20 ms frames with probability p and repeat the previous frame as crude concealment), and resample back to 16 kHz.
+Measure the LFCC (Chapter 6) distance between clean and degraded versions of the same clip, and between two different clean speakers.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>The channel distance is often comparable to or larger than the speaker distance in the high cepstral coefficients, which is why training without the channel transfers
+poorly. For real codecs (AMR, G.729, EVS) use ffmpeg or the reference codecs rather than this approximation.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">24.2</span><span class="ti">Check the loudness meter</span><span class="lvl">essential</span></div>
+<div class="eb"><p>Using <code>integrated_loudness</code>: (a) a 997 Hz sine at −20 dBFS peak; (b) the same sine with 2 s of silence appended; (c) a 100 Hz sine at the same peak level.
+Predict each, then measure.</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>(a) −23.0 LUFS (−3.01 − 20; at 16 kHz our meter reads −22.97, because the bilinear K-weighting is slightly warped near Nyquist). (b) About 0.2 LU lower (−23.19), not
+−23 − 10 log<sub>10</sub>(5/3) = −25.2: fully silent blocks fall below the −70 LUFS absolute gate and are dropped, but the few 400 ms blocks that straddle the end of the tone are
+partly silent, pass both gates and pull the mean down slightly. (c) −24.7 LUFS, lower than (a), because the K-weighting gives 100 Hz less weight than 1 kHz; RMS would call
+(a) and (c) equally loud.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">24.3</span><span class="ti">Correlation-aware SPRT</span><span class="lvl">predict then measure</span></div>
+<div class="eb"><p>Reproduce the simulation of §24.4 for ρ = 0, 0.5, 0.8. Then scale each LLR by (1 − ρ) before accumulating and measure error rates and average stopping times again.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Scaling restores error rates near the nominal level at the cost of more windows before stopping. The exact correction depends on the correlation structure; estimate ρ from
+consecutive window scores on genuine calls rather than assuming it.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">24.4</span><span class="ti">Capacity planning for a contact centre</span><span class="lvl">systems estimate</span></div>
+<div class="eb"><p>2,000 concurrent calls, 4 s windows every 2 s, a 300M-parameter encoder at about 150 GFLOPs per window (Chapter 23). How many GFLOP/s are needed, and how many GPUs
+sustaining 40 TFLOP/s effective? What changes with 1 s hops?</p>
+<details class="reveal"><summary>Solution</summary><div>
+<p>Each call produces a window every 2 s: 1,000 windows/s × 150 GFLOPs = 150 TFLOP/s → 4 GPUs at 40 TFLOP/s effective, before headroom. With 1 s hops: 300 TFLOP/s, 8 GPUs. Hop length
+is a direct cost multiplier; scoring every window is not always necessary once the SPRT has decided.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">24.5</span><span class="ti">Reverberation as augmentation</span><span class="lvl">implementation</span></div>
+<div class="eb"><p>Generate RIRs with RT60 from 0.2 to 1.0 s using <code>synthetic_rir</code>, apply them with <code>reverberate</code> to both classes during training with probability 0.3, and compare
+EER on a reverberated test set with and without this augmentation.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Without augmentation, reverberated bona fide audio is often scored as fake (reverberation smears and colours the spectrum like a synthesis artifact). With it, the gap
+narrows. Verify RT60 of your generated responses with <code>schroeder_rt60</code>.</p>
+</div></details>
+</div></div>
+
+<h2>Sources &amp; further reading</h2>
+<ul class="tiny">
+<li>S. Selvarajan, P. Verma and S. Singh, "Neural Defend ranks #1 … ARCAS on the Podonos independent leaderboard", technical report, <a href="https://arxiv.org/abs/2611.27215">arXiv:2611.27215</a> (§3.2 documents the Podonos telephony tracks; a vendor-authored report).</li>
+<li>ITU-R Recommendation BS.1770-4/5, "Algorithms to measure audio programme loudness and true-peak audio level"; EBU R128. B. De Man, "Evaluation of implementations of loudness standards", AES 2014 (any-rate K-weighting design).</li>
+<li>ITU-T G.711, G.729; 3GPP TS 26.090 (AMR), TS 26.190 (AMR-WB), TS 26.441 (EVS).</li>
+<li>A. Dowerah et al., "Speech DF Arena: a leaderboard for speech deepfake detection models", <a href="https://arxiv.org/abs/2509.02859">arXiv:2509.02859</a> (sensitivity study, Table 4).</li>
+<li>X. Wang et al., "ASVspoof 5: evaluation of spoofing, deepfake, and adversarial attack detection using crowdsourced speech", <a href="https://arxiv.org/abs/2601.03944">arXiv:2601.03944</a> (codec conditions).</li>
+<li>A. Wald, "Sequential tests of statistical hypotheses", <i>Ann. Math. Stat.</i> 16, 1945 · M. R. Schroeder, "New method of measuring reverberation time", <i>JASA</i> 37, 1965.</li>
+<li>Pellav3 model card (Speech Anti-Spoofing Arena), <a href="https://huggingface.co/SpeechAntiSpoofingBenchmarks/Pellav3">huggingface.co/SpeechAntiSpoofingBenchmarks/Pellav3</a> (preprocessing description).</li>
+<li>Reference code: <code>vdd/dsp.py</code> (a_law_encode, highpass_zero_phase, telephony_bandpass, k_weighting, integrated_loudness, loudness_normalize), <code>vdd/augment.py</code> (synthetic_rir, schroeder_rt60, reverberate, abstention_thresholds), <code>vdd/stream.py</code>, <code>vdd/ssm.py</code> (mamba_stream_step) · tests: <code>tests/test_vdd.py</code> (test_ch24_*).</li>
+</ul>
+
+</main>
+
+<script src="assets/chapters.js?v=1"></script>
+<script src="assets/course.js?v=1"></script>
+<script src="assets/viz.js?v=1"></script>
+<script src="assets/widgets.js?v=1"></script>
+<script src="assets/axes.js?v=1"></script>
+<script>initChapter("24");</script>
+</body>
+</html>

@@ -19,7 +19,7 @@ generators; and the equal error rate hides the operating point a real deployment
 metric you will see (EER, DCF and minDCF, actual DCF, Cllr, t-DCF) and computes them on score sets small enough to do by
 hand, then describes the datasets and the shortcut that made a famous one partly solvable by measuring silence.</p>
 
-<div class="mn orient"><span class="k">Builds on</span><a href="ch08-deepfakes.html">Ch&nbsp;08</a> &mdash; the attacks inside the datasets<br><a href="ch00-sampling.html">Ch&nbsp;00</a> &mdash; silence, padding and the pipeline<div class="sep"></div><span class="k">Leads to</span><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; calibration, fusion and generalisation<br><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; reading the results tables<div class="sep"></div><span class="k">Why this chapter</span>Every architecture chapter ends with a results table. This is the chapter that tells you what those numbers mean and what they do not.</div>
+<div class="mn orient"><span class="k">Builds on</span><a href="ch08-deepfakes.html">Ch&nbsp;08</a> &mdash; the attacks inside the datasets<br><a href="ch00-sampling.html">Ch&nbsp;00</a> &mdash; silence, padding and the pipeline<div class="sep"></div><span class="k">Leads to</span><a href="ch22-training.html">Ch&nbsp;22</a> &mdash; calibration, fusion and generalisation<br><a href="ch25-frontends-peft-eval.html">Ch&nbsp;25</a> &mdash; metrics at a fixed threshold, ECE, confidence intervals<br><a href="ch21-mamba-detectors.html">Ch&nbsp;21</a> &mdash; reading the results tables<div class="sep"></div><span class="k">Why this chapter</span>Every architecture chapter ends with a results table. This is the chapter that tells you what those numbers mean and what they do not.</div>
 
 <div class="box intuition">
 <span class="t">The whole chapter in six sentences</span>
@@ -232,6 +232,11 @@ consistent (Chapter 4). A detector that collapses when silence is removed has le
     <div class="opts"><div class="opt">At ~4 s per trial that is ~680 hours of audio; at a few hundred clips per second on one GPU it takes about an hour, and scores must be written per trial with IDs for the official scorer</div><div class="opt">The files are encrypted</div><div class="opt">It requires the ASV system</div><div class="opt">It is not possible on one GPU</div></div>
     <div class="expl"><b>Answer.</b> 611,829 × 4 s ≈ 2.45 × 10<sup>6</sup> s ≈ 680 h. Throughput, data loading and bookkeeping dominate. DF uses EER only (no tandem ASV scores), and one GPU is enough with batching.</div>
   </div>
+</div>
+
+<div class="box gotcha">
+<span class="t">EER is not what a deployment experiences</span>
+<p style="margin-bottom:0">EER and minDCF choose the best threshold with the test labels in hand. A shipped system has one threshold, fixed in advance, and is judged by FPR, FNR and accuracy at it. Chapter 25 computes those, shows how calibration alone moves accuracy by 18 points at an unchanged EER, and puts confidence intervals on every number.</p>
 </div>
 
 <h2>Mental model to keep</h2>
