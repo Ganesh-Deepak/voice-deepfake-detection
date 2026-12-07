@@ -18,6 +18,16 @@ computer stores a finite list of integers. Two decisions turn one into the other
 both leave fingerprints. This chapter derives exactly what is lost, because a deepfake detector is, in the
 end, a machine for noticing which fingerprints are present.</p>
 
+<div class="box history">
+<span class="t">How Part 0 teaches · you are at stage 1 of 3: hand in hand</span>
+<p style="margin-bottom:0">Part 0 assumes you have never studied sound or signal processing. It moves in three stages.
+<b>Stage 1, hand in hand (Chapters 0–1):</b> every idea starts from something you already know from daily life, every calculation is done
+for you step by step with small numbers, and new words are defined before they are used. <b>Stage 2, building intuition (Chapters 2–4):</b>
+you are asked to predict before you are told, and pictures come before formulas. <b>Stage 3, on your own (Chapters 5–7):</b> the
+chapters give you the question and the tools and let you derive the answer, with the solution one click away. In every chapter, read the
+<b>"In plain words"</b> box at the top of a section first; if it makes sense, the formal part that follows is the same idea written precisely.</p>
+</div>
+
 <div class="mn orient"><span class="k">Builds on</span>Nothing. School algebra and the cosine function.<div class="sep"></div><span class="k">Leads to</span><a href="ch01-sinusoids.html">Ch&nbsp;01</a> &mdash; why sinusoids are the right basis<br><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; the spectrum of a sampled signal<div class="sep"></div><span class="k">Why this chapter</span>Every model in this course starts from a tensor of shape (B, N) of 16 kHz samples. This chapter is what those numbers mean.</div>
 
 <div class="box intuition">
@@ -32,7 +42,111 @@ converted to float32 in [−1, 1), so they see nothing above 8 kHz. Resampling, 
 output rate all leave traces in exactly these two places: the band edge and the noise floor.</p>
 </div>
 
+<h2>Start here · sound before any maths</h2>
+
+<p>If you have never thought about what sound <i>is</i>, start with this section. It uses no formulas until the very end, and everything in it is
+needed later.</p>
+
+<h3>Step 1 · Sound is air being pushed and pulled</h3>
+<p>Clap your hands. The palms shove the air between them outwards; those air molecules shove their neighbours, which shove theirs, and a
+<b>ripple of squeezed air</b> travels away from you at about 343 metres per second (in room-temperature air). Right behind each squeezed region the air is
+slightly thinner than normal. When the ripple reaches your ear, it pushes your eardrum in (squeezed air) and lets it out (thinner air). That in-and-out
+motion is what you hear.</p>
+<p>Two things surprise most people. First, <b>the air itself does not travel</b> to you; only the pattern of squeezing does, like a wave passing through a
+crowd in a stadium while each person stays in their seat. Second, <b>the changes are tiny</b>. Normal conversation varies the air pressure by about
+0.02 pascal around an atmospheric pressure of about 101,325 pascal: a change of two parts in ten million. Ears and microphones are extraordinarily
+sensitive instruments.</p>
+
+<h3>Step 2 · Pitch is "how many pushes per second"</h3>
+<p>A voice makes sound by the vocal folds in the throat snapping open and shut, releasing puffs of air. If they do this 120 times a second, the eardrum is
+pushed 120 times a second, and you hear a pitch we describe as <b>120 hertz (Hz)</b>. "Hertz" just means "times per second". Typical speaking voices
+vibrate somewhere around 85–255 times a second; a whistle is a few thousand. Human hearing runs from about 20 Hz (a deep rumble) to about 20,000 Hz
+(a mosquito-like whine, and less with age). We write 1,000 Hz as 1 kHz ("kilohertz").</p>
+<ul>
+<li><b>Frequency</b> = how many cycles per second (Hz). Higher frequency = higher pitch.</li>
+<li><b>Period</b> = how long one cycle takes = 1 / frequency. A 1,000 Hz tone repeats every 1/1000 s = 1 millisecond.</li>
+<li><b>Amplitude</b> = how hard each push is. Bigger amplitude = louder.</li>
+</ul>
+
+<h3>Step 3 · A microphone turns pressure into a wiggly line</h3>
+<p>A microphone has a thin membrane that moves with the air, and electronics that turn its position into a voltage. Plot that voltage against time and
+you get the familiar <b>waveform</b>: a line wiggling above and below zero. Above zero means "air squeezed", below zero means "air thinner", and the line
+crosses zero whenever the pressure is exactly normal. Every audio file is a record of that line.</p>
+
+<h3>Step 4 · A computer can only store a list of numbers</h3>
+<p>The wiggly line is smooth: it has a value at every instant, and that value can be anything. A computer cannot store infinitely many instants or
+infinitely precise values. So it does two very ordinary things, and you already know both from daily life:</p>
+<ol>
+<li><b>It looks at the line at regular moments</b>, like a film camera taking 24 photographs per second of a moving scene. Each "photo" is one number,
+called a <b>sample</b>. How many it takes per second is the <b>sampling rate</b>. Speech models take 16,000 samples per second ("16 kHz").</li>
+<li><b>It rounds each number</b>, like measuring your height with a tape measure marked only in whole centimetres. How fine the markings are is the
+<b>bit depth</b>. 16 bits gives 65,536 possible values.</li>
+</ol>
+
+<div class="example">
+<span class="t">Worked by hand: eight samples of a 1 kHz tone</span>
+<p>Take the simplest sound: a pure tone at 1,000 Hz with amplitude 1, sampled 8,000 times per second. The question is just "where is the line at each
+sampling moment?"</p>
+<div class="step"><div class="i">1</div><div>One cycle of the tone lasts 1 ms. Samples come every 1/8000 s = 0.125 ms. So exactly <b>8 samples fit in one cycle</b>.</div></div>
+<div class="step"><div class="i">2</div><div>A full cycle of a cosine is a full turn around a circle, 360°. Eight equal steps around the circle are 0°, 45°, 90°, …, 315°.</div></div>
+<div class="step"><div class="i">3</div><div>The cosine of each angle gives the samples: cos 0° = 1, cos 45° = 0.707, cos 90° = 0, cos 135° = −0.707, cos 180° = −1, then −0.707, 0, 0.707.</div></div>
+<div class="step"><div class="i">4</div><div>So the computer stores the list <b>[1, 0.707, 0, −0.707, −1, −0.707, 0, 0.707]</b>, and the same eight numbers again every millisecond. That list
+<i>is</i> the sound, as far as any model is concerned.</div></div>
+</div>
+
+<div class="example">
+<span class="t">Worked by hand: rounding those samples</span>
+<p>Now pretend the computer can store only a few levels. With 3 bits there are 2³ = 8 levels; in this course's convention they are
+−1, −0.75, −0.5, −0.25, 0, 0.25, 0.5, 0.75 (steps of 0.25, and the top level stops one step short of 1).</p>
+<div class="step"><div class="i">1</div><div>0.707 is closest to 0.75: stored as 0.75, an error of 0.043.</div></div>
+<div class="step"><div class="i">2</div><div>1 has no level of its own; the nearest allowed one is 0.75, an error of 0.25. A value pushed beyond the largest level is <b>clipped</b>, a much bigger error than ordinary rounding.</div></div>
+<div class="step"><div class="i">3</div><div>0 and −1 are exact levels: no error. −0.707 → −0.75.</div></div>
+<div class="step"><div class="i">4</div><div>Stored list: [0.75, 0.75, 0, −0.75, −1, −0.75, 0, 0.75]. The small differences from the true values are <b>quantization error</b>. With 16 bits the steps are 1/32,768 wide and the errors become far too small to hear, but, as §0.3 shows, not too small for a detector to measure.</div></div>
+</div>
+
+<h3>Step 5 · Why a detector cares</h3>
+<p>Both steps throw information away, and they do it in characteristic ways. A voice generator produces its own list of numbers, at its own sampling rate
+and with its own rounding, and the recording is then re-sampled and re-rounded on the way to you. Traces of those steps are some of the clues a deepfake
+detector picks up. This chapter makes the two steps precise.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>word</th><th>plain meaning</th><th>example</th></tr></thead>
+<tbody>
+<tr><td>sample</td><td>one measurement of the waveform at one moment</td><td>0.707</td></tr>
+<tr><td>sampling rate f<sub>s</sub></td><td>samples per second</td><td>16,000 Hz = 16 kHz</td></tr>
+<tr><td>frequency f</td><td>cycles per second of a tone</td><td>a 120 Hz voice, a 1 kHz test tone</td></tr>
+<tr><td>period</td><td>seconds per cycle, 1/f</td><td>1 ms for 1 kHz</td></tr>
+<tr><td>amplitude</td><td>size of the wiggle; loudness</td><td>1 = the largest a file can hold</td></tr>
+<tr><td>bit depth b</td><td>how many bits per sample; 2<sup>b</sup> possible values</td><td>16 bits → 65,536 values</td></tr>
+<tr><td>Nyquist frequency</td><td>half the sampling rate: the highest frequency a sampled signal can hold (§0.2)</td><td>8 kHz for 16 kHz audio</td></tr>
+<tr><td>decibel (dB)</td><td>a ratio on a logarithmic scale; +20 dB = 10× the amplitude (§0.3)</td><td>a 16-bit file spans about 96 dB</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box intuition">
+<span class="t">Check yourself before going on</span>
+<p>Answer in your own words, then open the answers.</p>
+<ol>
+<li>What physically moves when sound travels: the air, or the pattern of squeezing?</li>
+<li>A tone at 250 Hz: how long is one cycle?</li>
+<li>At 16,000 samples per second, how many samples cover one cycle of a 250 Hz tone?</li>
+</ol>
+<details class="reveal"><summary>Answers</summary><div>
+<p>(1) The pattern. Each air molecule only jiggles back and forth around its place. (2) 1/250 s = 4 ms. (3) 16,000 × 0.004 = 64 samples per cycle,
+plenty to trace its shape. The trouble starts when a tone has fewer than 2 samples per cycle, which is §0.2.</p>
+</div></details>
+</div>
+
 <h2>0.1 · From pressure to a list of numbers</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">This section restates Steps 3 and 4 precisely. Two new habits start here: <b>x(t)</b> with round brackets means the smooth line at any
+time t (in seconds); <b>x[n]</b> with square brackets means the n-th number in the stored list. The only thing to take away is that the list has one
+axis, time, and its length N is "seconds × samples per second".</p>
+</div>
+
 
 <p>Sound in air is a small, fast variation of pressure around atmospheric pressure. A microphone diaphragm
 moves with it, and the electronics turn that motion into a voltage proportional to the pressure deviation. Call
@@ -85,6 +199,17 @@ tensor of shape <span class="shp">(<b data-axis="batch">B</b>, <b data-axis="tim
 </div>
 
 <h2>0.2 · Sampling a sinusoid</h2>
+<div class="box intuition">
+<span class="t">In plain words: the wagon-wheel effect</span>
+<p>In old films a stagecoach speeds up and its wheels seem to slow down, stop, and spin backwards. The camera takes 24 pictures per second. If a
+spoked wheel turns 23 times per second, each new picture catches it 23/24 of a turn further on, which looks exactly like 1/24 of a turn
+<i>backwards</i>. Your brain picks the simplest explanation: a wheel turning backwards once per second.</p>
+<p style="margin-bottom:0">Sampling sound does the same thing. If a tone wiggles too fast for the samples to keep up, fewer than 2 samples per wiggle, the
+samples line up with a slower wiggle and the computer records the wrong, lower pitch. This is called <b>aliasing</b>, and the speed limit, half the
+sampling rate, is the <b>Nyquist frequency</b>. For 16 kHz audio the limit is 8 kHz: a detector working at 16 kHz literally cannot see anything above
+8 kHz, and anything that was up there either got filtered away or folded down into the range it can see.</p>
+</div>
+
 
 <p>The simplest signal to reason about is a cosine of frequency <span class="math">f</span> Hz:
 <span class="math">x(t) = A cos(2πft + φ)</span>. Chapter 1 explains why every signal can be built from these;
@@ -176,6 +301,16 @@ one pipeline can latch onto that difference instead of onto the speech (Chapter 
 </div>
 
 <h2>0.3 · Quantization: the 6 dB per bit rule, derived</h2>
+<div class="box intuition">
+<span class="t">In plain words: rounding makes a faint hiss</span>
+<p>Rounding every sample to the nearest level adds a small error to each one, a little up, a little down, apparently at random. Played back, a stream
+of small random errors sounds like a faint <b>hiss</b> under the signal. Each extra bit doubles the number of levels, halves the step between them,
+and so halves the size of the typical error.</p>
+<p style="margin-bottom:0">Engineers compare sizes with <b>decibels</b> because the numbers involved range over many powers of ten. You need one rule:
+<b>+20 dB means 10× bigger in amplitude</b>, and halving the amplitude is −6 dB. So each extra bit lowers the hiss by about 6 dB, and 16 bits put it
+about 96 dB below the loudest possible sound. The rest of this section proves that and adds the exact constants.</p>
+</div>
+
 
 <p>An ADC with <span class="math">b</span> bits can output 2<sup>b</sup> distinct integers. For audio these are
 signed: a 16-bit sample is an <code>int16</code> in [−32768, 32767]. Libraries divide by 2<sup>b−1</sup> to get a
@@ -268,6 +403,12 @@ its output vocabulary, which is one reason early neural vocoders carried a chara
 </div>
 
 <h2>0.4 · The waveform as a tensor, and what the detector actually sees</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">A "tensor" is just a grid of numbers with named directions (axes). One clip is a single row of numbers: the time axis. A batch of
+clips stacked on top of each other is a table: one axis for "which clip", one for "which moment". Every model in this course starts from that table.</p>
+</div>
+
 
 <p>Here is the path from a file on disk to the first tensor a detector touches, with the shape at each step.</p>
 
@@ -328,6 +469,20 @@ and III are about the two ways of exposing those: hand-made time-frequency featu
 </ul>
 
 <h2>Exercises</h2>
+<p>Start with the <b>guided</b> exercise: each hint opens the next step, so you can stop as soon as you can finish alone. The later exercises give
+less help, and the last one gives none.</p>
+
+<div class="exercise">
+<div class="eh"><span class="n">0.0</span><span class="ti">Guided: find an alias by hand, then hear why it matters</span><span class="lvl">guided</span></div>
+<div class="eb"><p>A voice recording at 48 kHz contains a faint 10 kHz hiss from a cheap microphone. Someone converts it to 16 kHz by simply keeping every
+third sample, with no filter. What frequency does the hiss appear at afterwards, and why is that bad for a detector?</p>
+<details class="reveal"><summary>Hint 1 · what is the new speed limit?</summary><div><p>The new sampling rate is 16 kHz, so the Nyquist frequency is 16 / 2 = 8 kHz. 10 kHz is above it, so it will fold.</p></div></details>
+<details class="reveal"><summary>Hint 2 · apply the folding recipe</summary><div><p>r = 10 mod 16 = 10. Then the alias is min(r, 16 − r) = min(10, 6).</p></div></details>
+<details class="reveal"><summary>Hint 3 · the answer</summary><div><p>The hiss lands at <b>6 kHz</b>, inside the band the detector studies, where it looks like a high-frequency artifact. If genuine recordings in your
+training data went through this careless conversion and fakes did not (or the reverse), the detector can learn "6 kHz hiss = real", a shortcut. Proper
+resampling applies a low-pass filter below 8 kHz first, which removes the hiss instead of folding it (§0.2, the anti-aliasing filter).</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">0.1</span><span class="ti">Hear aliasing in numbers</span><span class="lvl">essential</span></div>
@@ -394,6 +549,18 @@ by the room and microphone. (b) Exact zeros give −∞ dBFS (log of 0); any fea
 epsilon itself becomes a constant value that only padded audio produces. (c) Many vocoders output a low, very
 stationary floor or near-digital silence between words. All three are trivially separable, which is exactly the
 silence shortcut of Chapter 9.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">0.6</span><span class="ti">Solo: a resampling audit</span><span class="lvl">on your own</span></div>
+<div class="eb"><p>Take any genuine recording at 44.1 or 48 kHz. Produce two 16 kHz versions: one with <code>scipy.signal.resample_poly</code> (which low-pass filters) and one
+by naive decimation of a 48 kHz file (every third sample). Find, by any method you like, a measurement that tells the two versions apart reliably. Then
+explain in two sentences what a detector trained on one and tested on the other might learn.</p>
+<details class="reveal"><summary>One possible answer</summary><div>
+<p>Energy in the top band (say 7–8 kHz) relative to 1–4 kHz is usually higher in the naive version, because content from 8–24 kHz has folded down into it.
+A detector trained with one resampler and tested with another can treat that band-edge energy as evidence of real or fake speech, which is a property of
+the pipeline, not of the voice. The fix is to resample every file the same way.</p>
 </div></details>
 </div></div>
 

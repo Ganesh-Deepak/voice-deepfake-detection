@@ -138,20 +138,62 @@ channels, the region that Chapters 6 and 8 identified as rich in vocoder artifac
 high-band fine structure. Second, per-utterance normalisation of the filterbanks removes level and channel offsets, the same effect as the loudness normalisation of
 Chapter 24.</p>
 
-<div class="example">
-<span class="t">Dual-view front ends (Pellav3)</span>
-<p>Pellav3 runs two encoders on the same 4 s window: XLS-R 1B (48 layers, 1,280-d; a learned mixture of its 49 hidden states) and w2v-BERT 2.0 (a mixture of 25 states).
-Each mixture goes to 256-d and two Res2Net-style blocks; the two are concatenated to 512-d, pass two shared blocks, attentive statistics pooling (mean and standard
-deviation, 1,024-d) and Linear(1024, 1). The encoders are 962.5M + 580.5M = 1,543.0M parameters, consistent with the card's 1,544.09M total. Two views pre-trained on
-different inputs (raw waveform versus filterbanks) and data make different errors, which is the classic argument for fusion (Chapter 22), here done inside one network.
-The cost is about five times the compute of XLS-R 300M.</p>
+<h3>Three 2024–2026 back ends, read from their released code</h3>
+<p>Papers describe back ends in a sentence; the code decides what actually runs. The three below are transcribed from the authors' released
+PyTorch into NumPy (<code>vdd/backends.py</code>), with inference-mode BatchNorm, and every count is asserted in
+<code>test_ch25_backends_from_released_code</code>.</p>
+
+<div class="tw">
+<table>
+<thead><tr><th>back end</th><th>forward pass, with shapes</th><th class="num">parameters</th><th>what the code shows that the abstract does not</th></tr></thead>
+<tbody>
+<tr><td><b>SLS</b><br>Zhang et al. 2024<br>(XLS-R 300M)</td>
+<td>24 layer outputs (24, B, 201, 1024) → mean over time (B, 24, 1024) → sigmoid(Linear(1024, 1)) = one gate per layer (B, 24) → gated sum (B, 201, 1024) → BN, SELU, 3×3 max-pool (B, 67, 341) → flatten 22,847 → Linear → 1024 → SELU → Linear → 2 → SELU → log-softmax</td>
+<td class="num">23,399,429</td>
+<td>gates are independent sigmoids, not a softmax, and depend on the clip; the flatten fixes the input at exactly 201 frames (4 s); 99.99% of the parameters are one Linear(22847, 1024); a SELU is applied to the logits</td></tr>
+<tr><td><b>Nes2Net-X</b><br>Liu et al. 2025<br>(WavLM-Large in the released code)</td>
+<td>(B, T, 1024) → split into 8 groups of 128 → groups 0–6: running sum, then an inner Res2Net block (8 splits of 16, 3-tap convs, learned weighted sums, SE), ReLU, BN → concat with group 7 (B, 1024, T) → BN, ReLU → mean over T → Linear(1024, 1)</td>
+<td class="num">511,014</td>
+<td>no 1024 → 128 projection: the nesting itself keeps every conv small (16 channels); the "X" variant replaces the inner running sum by a learned weighted sum over a growing stack of branches</td></tr>
+<tr><td><b>Pellav3</b> dual view<br>(XLS-R 1B + w2v-BERT 2.0)</td>
+<td>softmax mix of 49 states (B, F<sub>x</sub>, 1280) and of 25 states (B, F<sub>w</sub>, 1024) → Linear to 256 + 2 Res2Blocks each → truncate both to F = min(F<sub>x</sub>, F<sub>w</sub>) → concat (B, 512, F) → 2 Res2Blocks → attentive statistics pooling (attention 512 → 128 → 1) → (B, 1024) → Linear(1024, 1) = logit(fake)</td>
+<td class="num">1,105,228</td>
+<td>Res2Blocks use LayerNorm (not BatchNorm) and no SE; views are aligned by truncation, not interpolation; the w2v-BERT branch carries a frame mask, the XLS-R branch does not</td></tr>
+</tbody>
+</table>
 </div>
 
-<h3>Lighter back ends on all layers</h3>
-<p><b>SLS</b> (sensitive layer selection, Zhang et al. 2024) feeds every XLS-R layer's output to a small classifier with learned layer weights; it is the Arena's best
-average EER. <b>Nes2Net</b> (Liu et al. 2025) is a nested Res2Net back end that works on the full 1,024-d features without a dimensionality-reduction layer and reports
-an 87% reduction in back-end computation relative to its baselines. Both are close relatives of the layer-weighted pooling of Chapter 16 and MHFA of
-Chapter 18.</p>
+<div class="example">
+<span class="t">Worked example: reconciling 1.54 billion parameters exactly</span>
+<div class="step"><div class="i">1</div><div>XLS-R 1B as a Hugging Face Wav2Vec2Model (48 layers, 1,280-d, FFN 5,120, layer-norm conv encoder): 962,497,408, minus the masked-frame embedding not used at inference (1,280) = 962,496,128.</div></div>
+<div class="step"><div class="i">2</div><div>w2v-BERT 2.0 (§25.3): 580,493,120 − 1,024 = 580,492,096.</div></div>
+<div class="step"><div class="i">3</div><div>The dual-view back end: layer weights 74, projections 327,936 + 262,400, four 256-channel Res2Blocks 150,272, two 512-channel Res2Blocks 297,728, attention 65,793, head 1,025 = 1,105,228.</div></div>
+<div class="step"><div class="i">4</div><div>Sum: 1,544,093,452, exactly the forward-path count printed by the released Pellav3 code (its 1,544,130,575 total adds 37,123 auxiliary training parameters). The back end is 0.07% of the model; the two encoders cost about five times the compute of XLS-R 300M.</div></div>
+</div>
+
+<p>Read side by side, the three disagree about where capacity belongs. SLS spends 23M parameters on one dense layer over a pooled time–frequency image,
+which ties it to a fixed input length. Nes2Net spends half a million on multi-scale convolutions that work for any length. Pellav3 spends about a million and
+puts its capacity into a second encoder instead. All three use every hidden layer, the common thread with Chapters 16 and 18. The Arena's best average EER
+(13.84%) belongs to SLS; Nes2Net reports an 87% reduction in back-end computation relative to its baselines; Pellav3's results come without a paper or training
+data (§25.1).</p>
+
+<div class="quiz" data-title="Checkpoint 2a · back ends from code">
+  <div class="qitem" data-answer="1">
+    <div class="qq">An SLS model trained on 4 s crops is given a 6 s clip without cropping. What happens?</div>
+    <div class="opts"><div class="opt">It averages over the extra frames</div><div class="opt">It fails: 6 s gives about 300 frames, the max-pooled image flattens to more than 22,847 numbers, and Linear(22847, 1024) cannot accept it</div><div class="opt">It ignores the last 2 s automatically</div><div class="opt">The gates rescale it</div></div>
+    <div class="expl"><b>Answer.</b> A flatten over time makes the architecture length-specific. Score long audio as 4 s windows (Chapter 24).</div>
+  </div>
+  <div class="qitem" data-answer="0">
+    <div class="qq">Why can SLS's layer weights all be near 1 at once, while MHFA's or Pellav3's cannot?</div>
+    <div class="opts"><div class="opt">SLS uses an independent sigmoid per layer, so the weights need not sum to 1; softmax weights compete and always sum to 1</div><div class="opt">SLS has fewer layers</div><div class="opt">Because of BatchNorm</div><div class="opt">They can in all three</div></div>
+    <div class="expl"><b>Answer.</b> With sigmoid gates the scale of the summed feature can grow with the number of active layers; the BatchNorm after the sum absorbs that.</div>
+  </div>
+  <div class="qitem" data-answer="2">
+    <div class="qq">Pellav3 aligns XLS-R frames (F<sub>x</sub>) and w2v-BERT frames (F<sub>w</sub>) by truncating both to min(F<sub>x</sub>, F<sub>w</sub>). Why is that acceptable here?</div>
+    <div class="opts"><div class="opt">The encoders share weights</div><div class="opt">Interpolation is impossible</div><div class="opt">Both run at 50 frames per second from t = 0 (XLS-R's 320-sample stride; w2v-BERT's 10 ms hop stacked in pairs), so frame k of each describes nearly the same 20 ms; they differ only by a frame or two at the end</div><div class="opt">Because the clip is always silent at the end</div></div>
+    <div class="expl"><b>Answer.</b> With 64,000 samples XLS-R gives 199 frames and w2v-BERT 199 stacked frames; the truncation is a safety net for edge cases.</div>
+  </div>
+</div>
 
 <div class="quiz" data-title="Checkpoint 2 · w2v-BERT 2.0">
   <div class="qitem" data-answer="2">
@@ -245,6 +287,7 @@ generators are newer than training ones. The temporal split is the right protoco
 <li>Pooled minus average EER measures score drift across conditions.</li>
 <li>w2v-BERT 2.0: fbank (402, 80) → stacked (201, 160) → 24 Conformer layers (201, 1024), 580,493,120 parameters.</li>
 <li>LoRA: r(d<sub>in</sub> + d<sub>out</sub>) per matrix, mergeable. WPT: tens of thousands of numbers per layer, no change to weights. Neither saves forward compute.</li>
+<li>Read back ends from their code: SLS (sigmoid layer gates, 23.4M, fixed 4 s), Nes2Net-X (nested Res2Net, 0.5M, any length), Pellav3 (two encoders, 1.1M head, truncation alignment).</li>
 <li>Attribution is metric learning: angular margins, centroids, an "unknown" threshold, and temporal splits.</li>
 </ul>
 
@@ -288,6 +331,16 @@ calibrated on generators that were held out from training, not on training ones.
 </div></details>
 </div></div>
 
+<div class="exercise">
+<div class="eh"><span class="n">25.5</span><span class="ti">Three back ends on one encoder</span><span class="lvl">experiment</span></div>
+<div class="eb"><p>Port <code>sls_forward</code>, <code>nes2net_forward</code> and the shared part of <code>pellav3_head</code> to PyTorch (check each against the NumPy version on
+random weights to 1e-5), put each on the same frozen XLS-R 300M, train on ASVspoof 2019 LA, and compare In-the-Wild EER, trainable parameters and back-end FLOPs.</p>
+<details class="reveal"><summary>What to expect</summary><div>
+<p>Matching the NumPy reference on random weights catches transposes and BatchNorm-mode bugs before any training. With a frozen encoder the back ends differ more than
+with fine-tuning; the 23M-parameter SLS head has by far the most capacity to overfit a single training corpus, so watch its gap between development and In-the-Wild EER.</p>
+</div></details>
+</div></div>
+
 <h2>Sources &amp; further reading</h2>
 <ul class="tiny">
 <li>A. Dowerah et al., "Speech DF Arena", <a href="https://arxiv.org/abs/2509.02859">arXiv:2509.02859</a>.</li>
@@ -298,6 +351,7 @@ calibrated on generators that were held out from training, not on training ones.
 <li>Q. Zhang et al., "Audio deepfake detection with self-supervised XLS-R and SLS classifier", ACM MM 2024 · T. Liu et al., "Nes2Net", <a href="https://arxiv.org/abs/2504.05657">arXiv:2504.05657</a>.</li>
 <li>E. Hu et al., "LoRA: low-rank adaptation of large language models", ICLR 2022 · J. Deng et al., "ArcFace: additive angular margin loss", CVPR 2019.</li>
 <li>Kumar et al., "Who synthesized this?", Interspeech 2026 (abstract) · Pellav3 model card, <a href="https://huggingface.co/SpeechAntiSpoofingBenchmarks/Pellav3">huggingface.co/SpeechAntiSpoofingBenchmarks/Pellav3</a>.</li>
+<li>Released code transcribed in <code>vdd/backends.py</code>: <a href="https://github.com/QiShanZhang/SLSforADD">github.com/QiShanZhang/SLSforADD</a> (model.py) · <a href="https://github.com/Liu-Tianchi/Nes2Net">github.com/Liu-Tianchi/Nes2Net</a> (models/WavLM_Nes2Net_X.py; speech configurations in Nes2Net_ASVspoof_ITW) · Pellav3 <code>_net.py</code> and <code>_upstream_pellav3_infer.py</code> on the model card (MIT).</li>
 <li>Reference code: <code>vdd/metrics.py</code> (fixed_threshold_report, bootstrap_ci, eer_ci_parametric, expected_calibration_error), <code>vdd/models.py</code> (w2v_bert2_params, lora_linear, wpt_params, haar_dwt_rows, aam_softmax_loss, nearest_centroid), <code>vdd/dsp.py</code> (kaldi_fbank_stacked) · tests: test_ch25_*.</li>
 </ul>
 

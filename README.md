@@ -17,7 +17,7 @@ timer**. Every section is always on the page; nothing changes state unless the r
 ```bash
 python3 -m http.server 8000 --directory course      # then open http://127.0.0.1:8000/
 pip install -r requirements.txt                     # numpy, scipy
-python tests/test_vdd.py                            # 42 test groups: every number the course computes
+python tests/test_vdd.py                            # 44 test groups: every number the course computes
 ```
 
 ## What's here
@@ -44,6 +44,9 @@ vdd/                    reference implementation, numpy only, shapes on every li
                         synthetic RIRs and Schroeder RT60, cross-segment mixing, abstention thresholds
   stream.py             windowing, EWMA and SPRT with explicit state, three-zone decisions, latency
   provenance.py         toy spread-spectrum watermark (embed/detect) and byte hashing (C2PA-style)
+  backends.py           SLS, Nes2Net-X and Pellav3's dual-view head, transcribed from the released code
+  codecs.py             real codecs via ffmpeg (G.711, G.726, GSM-FR, G.722, Opus, MP3), packet loss;
+                        AMR/G.729/EVS listed with their reference implementations
 tests/
   test_vdd.py           asserts every quoted number and every recurrent/parallel equivalence
   check_ui.js           structure, WCAG contrast in both themes, colour-blind-safe axis hues,
@@ -61,6 +64,11 @@ tests/
 | **IV · Backends** | 17–21 | AASIST traced through its code; pooling and MHFA; Conformer and TCM; state space models from S4 to Hydra and Gated DeltaNet; Mamba detectors and XLSR-MamBo |
 | **V · Making It Work** | 22–23 | RawBoost, codecs, shortcuts, checkpoint selection, calibration and fusion; the capstone trace and build plan |
 | **VI · Production and the 2026 Frontier** | 24–27 | Telephony codecs, loudness and high-pass hygiene, reverberation, streaming with EWMA/SPRT and abstention; 2026 benchmarks read critically, fixed-threshold metrics and intervals, w2v-BERT 2.0, LoRA and wavelet prompt tuning, source attribution; partial-spoof localisation and faithful explanations; watermarks, C2PA and the 2026 disclosure laws |
+
+Part 0 is written for readers with no audio or DSP background and teaches in three stages: hand in hand (Ch 0–1: everyday
+analogies, "Start here" sections, every calculation shown), building intuition (Ch 2–4: "Predict first" questions before each
+result) and on your own (Ch 5–7: "Derive it yourself" questions before each section). Exercise sets run from a guided exercise
+with step-by-step hints to an open problem with none.
 
 Every chapter has worked examples with every number shown, shape annotations on every tensor, about three quiz
 questions per major section with explanations of the distractors, 4–6 exercises with solutions, and sources.

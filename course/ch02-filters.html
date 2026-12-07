@@ -19,6 +19,13 @@ acts on each sinusoid by scaling and rotating its phasor, and builds the filters
 including the pre-emphasis step at the front of MFCC and LFCC. It ends where neural networks begin: a
 convolutional layer is a bank of learned FIR filters.</p>
 
+<div class="box history">
+<span class="t">Stage 2 of 3 · building intuition</span>
+<p style="margin-bottom:0">From here on, each new idea starts with a picture or an everyday example, then a <b>"Predict first"</b> question: commit to a guess
+before you read the answer. A wrong guess you then correct sticks far better than a fact you only read. Calculations are still shown, but with fewer
+in-between steps than in Chapters 0–1.</p>
+</div>
+
 <div class="mn orient"><span class="k">Builds on</span><a href="ch01-sinusoids.html">Ch&nbsp;01</a> &mdash; phasors; a delay is a phase shift<div class="sep"></div><span class="k">Leads to</span><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; the convolution theorem<br><a href="ch07-speech.html">Ch&nbsp;07</a> &mdash; the vocal tract as an IIR filter<br><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; Conv1d as a learned filter bank<div class="sep"></div><span class="k">Why this chapter</span>"Channel effects", "codec artifacts", "spectral envelope" and "SincNet" all mean "a filter did this". You need to know what a filter can and cannot do.</div>
 
 <div class="box intuition">
@@ -35,7 +42,39 @@ is a 2-tap FIR that tilts the spectrum up by about 6 dB per octave. A 1-D convol
 C<sub>out</sub> learned FIR filters to C<sub>in</sub> channels, and in PyTorch it is technically a correlation.</p>
 </div>
 
+<h2>Start here · a filter is a recipe for mixing neighbours</h2>
+
+<p>You have used filters all your life without the word. Smoothing a jumpy daily step count into a "7-day average" is a filter. The bass and treble knobs
+on a speaker are filters. Shouting in a stairwell and hearing the echo die away is the stairwell acting as a filter on your voice. In each case, every
+output value is made by <b>mixing the current input with nearby past inputs</b> (or past outputs), using the same recipe at every moment.</p>
+
+<div class="example">
+<span class="t">Worked example: the simplest smoother</span>
+<p>Recipe: "output = average of this sample and the previous one", y[n] = ½x[n] + ½x[n−1]. Treat anything before the start as 0.</p>
+<div class="step"><div class="i">1</div><div>Input a single click, x = [1, 0, 0, 0]. Output [0.5, 0.5, 0, 0]. The output for a single click is called the <b>impulse response</b>; here it is just the recipe's weights, [½, ½].</div></div>
+<div class="step"><div class="i">2</div><div>Input a slow ramp, x = [1, 2, 3, 4]. Output [0.5, 1.5, 2.5, 3.5]: the same ramp, slightly delayed. Slow changes pass through.</div></div>
+</div>
+
+<div class="box intuition">
+<span class="t">Predict first</span>
+<p>Feed the same smoother the fastest possible wiggle, x = [1, −1, 1, −1, 1, −1], which alternates every sample (the Nyquist frequency of Chapter 0). What comes out?</p>
+<details class="reveal"><summary>Answer</summary><div>
+<p>[0.5, 0, 0, 0, 0, 0]: after the first sample each output averages a +1 and a −1, which is exactly 0. The smoother lets slow signals through and <b>removes
+the fastest one completely</b>. It is a low-pass filter. Everything in this chapter is a precise version of that observation: a filter's recipe of weights
+decides, frequency by frequency, how much passes.</p>
+</div></details>
+</div>
+
+<p>Two more words you need. A filter that only mixes past <i>inputs</i> (like the smoother) is <b>FIR</b>, "finite impulse response": a click goes in and
+dies after a fixed number of samples. A filter that also feeds back its own past <i>outputs</i> is <b>IIR</b>, "infinite impulse response": y[n] = x[n] + 0.5y[n−1]
+turns a click into 1, 0.5, 0.25, 0.125, … for ever, like an echo fading in a stairwell.</p>
+
 <h2>2.1 · Two assumptions that force convolution</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">Two common-sense properties, "twice the input gives twice the output" (linearity) and "the recipe is the same at every moment" (time invariance), are enough to prove that any such system is a weighted mix of neighbours, an operation called <b>convolution</b>. And the weights are exactly the response to a single click. Knowing how a system answers one click tells you how it answers everything.</p>
+</div>
+
 
 <p>Write a system as an operator <span class="math">S</span> that turns an input sequence into an output sequence.
 Assume:</p>
@@ -96,6 +135,11 @@ N<sub>out</sub> = ⌊ (N + 2p − L) / s ⌋ + 1
 </div>
 
 <h2>2.2 · Sinusoids in, the same sinusoids out: the frequency response</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">Feed a pure tone into a filter and a pure tone of the <b>same frequency</b> comes out, only louder or quieter and shifted in time. The filter cannot invent new pitches. So a filter is fully described by two curves: how much it scales each frequency (the magnitude response) and how much it delays each one (the phase response). The smoother above has magnitude 1 at the lowest frequency and 0 at the highest.</p>
+</div>
+
 
 <p>Feed a complex sinusoid <span class="math">x[n] = e<sup>jωn</sup></span> into a convolution:</p>
 
@@ -131,6 +175,11 @@ shape. The general measure is the <b>group delay</b>, <span class="math">τ(ω) 
 is constant for linear-phase filters and varies sharply near the resonances of IIR filters.</p>
 
 <h2>2.3 · FIR and IIR filters, poles and zeros</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">A <b>zero</b> is a frequency the filter wipes out, as the smoother wipes out the alternating signal. A <b>pole</b> is a frequency the feedback loop amplifies, the way a stairwell rings at its own favourite pitches. Speech itself works this way: the throat and mouth are a filter whose poles are the vowel resonances (formants, Chapter 7).</p>
+</div>
+
 
 <p>An <b>FIR</b> (finite impulse response) filter computes each output from a finite window of inputs. An
 <b>IIR</b> (infinite impulse response) filter also feeds back past <b>outputs</b>:</p>
@@ -191,6 +240,11 @@ about BW Hz. A filter is stable only if every pole has |z| &lt; 1.</p>
 </div>
 
 <h2>2.4 · Pre-emphasis: the first operation in MFCC and LFCC</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">Voices put much more energy into low frequencies than high ones, so high-frequency detail is quiet and easy to drown. Pre-emphasis is a "subtract most of the previous sample" filter that turns the low end down and the high end up before features are computed.</p>
+</div>
+
 
 <p>Voiced speech has a spectrum that falls by roughly 12 dB per octave from the glottal source, partly
 compensated by about +6 dB per octave from radiation at the lips, for a net tilt of about −6 dB per octave.
@@ -215,7 +269,21 @@ low band before features are computed, so any feature built afterwards (MFCC, LF
 region more heavily. Chapter 6 shows that this is exactly the region where many spoofing artifacts are, which is one
 reason linear-frequency features beat mel features on ASVspoof.</p>
 
+<div class="box intuition">
+<span class="t">Predict first</span>
+<p>Pre-emphasis is y[n] = x[n] − 0.97x[n−1]. Before reading on, guess: what does it do to a very slow signal (nearly constant), and to the alternating signal [1, −1, 1, −1]?</p>
+<details class="reveal"><summary>Answer</summary><div>
+<p>A constant c becomes c − 0.97c = 0.03c, a gain of 0.03 (−30.5 dB). The alternating signal becomes 1 − 0.97 × (−1) = 1.97, a gain of +5.9 dB. At 16 kHz the gain is
+−26.2 dB at 100 Hz, −8.3 dB at 1 kHz, +2.9 dB at 4 kHz and +5.7 dB at 7 kHz. It is the smoother's mirror image: a high-pass tilt.</p>
+</div></details>
+</div>
+
 <h2>2.5 · From filters to convolutional layers</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">A convolutional layer in a neural network is a bank of FIR filters whose weights are learned instead of designed. Everything above, impulse responses, frequency responses, zeros, applies to each learned kernel. When a detector "learns its own features" from raw audio, it is learning which filters to apply.</p>
+</div>
+
 
 <p>A 1-D convolutional layer in PyTorch, <code>nn.Conv1d(C_in, C_out, kernel_size=L)</code>, holds a weight tensor
 of shape <span class="shp">(<b data-axis="feat">C_out</b>, <b data-axis="feat">C_in</b>, L)</span>. For each output
@@ -269,6 +337,15 @@ the same structure as a multirate DSP pipeline, learned end to end.</p>
 </ul>
 
 <h2>Exercises</h2>
+<p>Start with the guided exercise (two hints), then work through the rest; the last one has no hints.</p>
+
+<div class="exercise">
+<div class="eh"><span class="n">2.0</span><span class="ti">Guided: design a filter that deletes one frequency</span><span class="lvl">guided</span></div>
+<div class="eb"><p>Mains electricity makes a 50 Hz hum. Find a 3-tap FIR filter y[n] = x[n] + a·x[n−1] + x[n−2] that outputs exactly zero for a 50 Hz tone sampled at 16 kHz.</p>
+<details class="reveal"><summary>Hint 1 · use the spinning arrow</summary><div><p>Put in x[n] = e<sup>jωn</sup>. The output is e<sup>jωn</sup>(1 + a e<sup>−jω</sup> + e<sup>−2jω</sup>) = e<sup>jωn</sup> e<sup>−jω</sup>(e<sup>jω</sup> + a + e<sup>−jω</sup>) = e<sup>jω(n−1)</sup>(2cos ω + a).</p></div></details>
+<details class="reveal"><summary>Hint 2 · solve</summary><div><p>Zero output needs a = −2cos ω with ω = 2π·50/16000 = 0.019635: <b>a = −1.99961</b>. The filter places a zero exactly on 50 Hz (a "notch"). Check its gain at 1 kHz with numpy; you will find it also cuts low frequencies broadly, which is why practical notch filters add feedback (poles) next to the zero.</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">2.1</span><span class="ti">Convolution three ways</span><span class="lvl">implementation</span></div>
@@ -326,6 +403,17 @@ per clip? (b) The same via FFT convolution (one FFT of size 65,536 for the input
 70 × 65,536 complex products (about 2.8 × 10<sup>7</sup>), so about 7.7 × 10<sup>8</sup> flops. (c) Direct (≈1.16 × 10<sup>9</sup> flops
 counting a MAC as 2) and FFT are within 1.5× of each other at L = 129; FFT convolution only wins clearly for long
 kernels. On a GPU the direct form is also better parallelised, so frameworks use it.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">2.6</span><span class="ti">Solo: identify a mystery filter</span><span class="lvl">on your own</span></div>
+<div class="eb"><p>A colleague gives you a black-box function <code>f(x)</code> that filters audio. Using only calls to <code>f</code>, determine whether it is linear and time-invariant,
+find its impulse response, and plot its magnitude response in dB. Test it on <code>lambda x: scipy.signal.lfilter([1, -0.97], 1, x)</code> and on <code>lambda x: np.tanh(3 * x)</code>.</p>
+<details class="reveal"><summary>One approach</summary><div>
+<p>Linearity: compare f(a·x1 + b·x2) with a·f(x1) + b·f(x2). Time invariance: compare f of a delayed input with the delayed f(x). If both hold, f of a unit click gives the
+impulse response h, and |FFT(h)| in dB is the magnitude response. Pre-emphasis passes both tests; tanh fails linearity (it squashes large values), so it has no
+impulse response that describes it. Such non-linear effects, like clipping, are what RawBoost's non-linear terms imitate (Chapter 22).</p>
 </div></details>
 </div></div>
 

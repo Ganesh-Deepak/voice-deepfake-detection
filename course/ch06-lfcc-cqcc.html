@@ -19,6 +19,13 @@ coarse at the top, but whose time resolution is the reverse. Phase features keep
 discards. This chapter builds each from the parts of Chapters 3–5, with the exact configurations of the ASVspoof
 baselines, and explains what each sees that mel cannot.</p>
 
+<div class="box history">
+<span class="t">Stage 3 of 3 · on your own</span>
+<p style="margin-bottom:0">Same pattern as Chapter 5: try each "Derive it yourself" question with the tools you already have, then read the section as the
+worked answer. This chapter asks you to reason like the people who designed anti-spoofing features: start from where the evidence is, and design the
+transform to keep it.</p>
+</div>
+
 <div class="mn orient"><span class="k">Builds on</span><a href="ch05-mel-mfcc.html">Ch&nbsp;05</a> &mdash; filterbank → log → DCT<br><a href="ch04-stft.html">Ch&nbsp;04</a> &mdash; the time-frequency trade-off<div class="sep"></div><span class="k">Leads to</span><a href="ch09-metrics.html">Ch&nbsp;09</a> &mdash; the LFCC-GMM and CQCC-GMM baselines<br><a href="ch11-cnn.html">Ch&nbsp;11</a> &mdash; LFCC-LCNN and learnable filterbanks<div class="sep"></div><span class="k">Why this chapter</span>LFCC and CQCC are still the official baselines, and the reasons they beat MFCC are the reasons learned front ends work.</div>
 
 <div class="box intuition">
@@ -35,6 +42,14 @@ all magnitude features discard.</p>
 </div>
 
 <h2>6.1 · Where the evidence is: sub-band analysis</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Before reading: if you had to bet on one band of a 16 kHz recording to hold the traces of a neural vocoder, would you pick 0–1 kHz, 1–4 kHz or 4–8 kHz? Give two reasons from earlier chapters.</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>Most studies find 4–8 kHz (plus the very lowest band) the most informative. Two reasons you could give: generators are trained with losses on mel spectrograms, which (Chapter 5) give the top half of the band only a quarter of the filters, so errors there are cheap for the generator and survive; and upsampling inside vocoders leaves mirror images near the top of the band (Chapter 8, and the folding of Chapter 0).</p>
+</div></details>
+</div>
+
 
 <p>Many studies split the spectrum into sub-bands, trained a detector on each band alone, and asked which band
 separates bona fide from spoofed speech best. The repeated finding (for example Sriskandaraja et al. 2016 and
@@ -56,6 +71,14 @@ filters) that differ between real recordings and generated audio.</li>
 emphasis.</p>
 
 <h2>6.2 · LFCC: the mel pipeline with linear filters</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Replace 80 mel filters with 70 equally spaced triangles from 0 to 8 kHz (72 edge points). How far apart are their centres, and how many lie above 4 kHz? Compare with the 19 of 80 mel filters from Chapter 5.</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>Edges are 8000/71 = 112.7 Hz apart, so centres are too. Centres above 4 kHz: i·112.7 &gt; 4000 gives i = 36…70, <b>35 of 70</b>, half the bank, against 19 of 80 for mel. Same pipeline, but the high band now gets its fair share of resolution.</p>
+</div></details>
+</div>
+
 
 <p>Replace the mel-spaced triangle edges with equally spaced ones and keep everything else:</p>
 
@@ -103,6 +126,14 @@ emphasis.</p>
 </div>
 
 <h2>6.3 · The constant-Q transform</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>A constant-Q transform puts B = 96 bins in every octave, so neighbouring bins differ by a factor 2<sup>1/96</sup>. From 15.625 Hz to 8 kHz, how many octaves and how many bins? How many Hz apart are neighbouring bins at the bottom and near the top?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>8000/15.625 = 512 = 2<sup>9</sup>: 9 octaves, 9 × 96 = <b>864 bins</b>. The spacing is (2<sup>1/96</sup> − 1) ≈ 0.725% of the frequency: <b>0.113 Hz</b> at 15.6 Hz and about <b>58 Hz</b> near 8 kHz. Very fine at the bottom, coarse at the top: the opposite trade-off to a fixed-length STFT.</p>
+</div></details>
+</div>
+
 
 <p>The STFT uses one window for all frequencies, so every bin has the same width in Hz: 31.25 Hz at n_fft 512.
 That is a coarse 25% of the frequency at 125 Hz and a needlessly fine 0.4% at 8 kHz. Musical and auditory analysis
@@ -130,6 +161,14 @@ X<sup>CQ</sup>[k, t] = <span class="frac"><span class="n">1</span><span class="d
 B = 12: the peak is at bin 24, two octaves up (110 · 2<sup>24/12</sup> = 440 Hz), in a (63, 16) output.</p>
 
 <h2>6.4 · CQCC: why the resampling step exists</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>The cepstrum is a DCT along the frequency axis. What does a DCT silently assume about the spacing of its inputs, and what goes wrong if you feed it the 864 CQT bins directly?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>A DCT assumes equally spaced samples. CQT bins are geometrically spaced, so one "step" means 0.1 Hz at the bottom and 58 Hz at the top; a cosine ripple along the bin index corresponds to completely different spectral ripples in different regions. Resampling the log-CQT onto a uniform grid first restores the meaning of each cepstral coefficient.</p>
+</div></details>
+</div>
+
 
 <p>The cepstrum is a DCT over the frequency axis, and a DCT assumes its inputs are samples at <b>equal spacing</b>.
 CQT bins are geometrically spaced, so applying the DCT directly would treat a 0.1 Hz step at the bottom and a 57 Hz
@@ -194,6 +233,14 @@ two are complementary, which is why fusing them helped.</p>
 </div>
 
 <h2>6.5 · Phase features</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Every feature so far keeps |X|² and discards the angle of X. Give one reason a vocoder could get phase badly wrong yet still sound natural, and therefore why phase might be useful evidence.</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>The ear is largely insensitive to phase relationships within a short frame, so generators are not pushed hard to get them right (some reconstruct phase with iterative estimates such as Griffin-Lim, Chapter 4). Errors a listener cannot hear are exactly what a detector can exploit.</p>
+</div></details>
+</div>
+
 
 <p>All of the above discard phase. Two phase-derived features recur in the anti-spoofing literature:</p>
 
@@ -214,6 +261,14 @@ leave inconsistencies here.</li>
     return (X.real * Y.real + X.imag * Y.imag) / (np.abs(X)**2 + 1e-10)   # in samples</code></pre>
 
 <h2>6.6 · From hand-crafted to learned</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Write LFCC as a chain of operations and mark each as linear or non-linear. What kind of neural network has the same shape, and which of its parts could be learned instead of fixed?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>Linear (STFT) → non-linear (|·|²) → linear (filterbank) → non-linear (log) → linear (DCT). That is a small network with fixed weights: linear layers alternating with fixed non-linearities. Learning the first linear stage gives SincNet and RawNet2; learning all of them, from far more data, is what the SSL encoders of Part III do.</p>
+</div></details>
+</div>
+
 
 <p>Every feature in this chapter is a fixed linear transform (STFT or CQT), a fixed non-linearity (|·|², log), and
 another fixed linear transform (filterbank, DCT). A convolutional network on the raw waveform can learn the first
@@ -250,6 +305,13 @@ inexpensive detectors where a 300M-parameter encoder is not an option.</p>
 </ul>
 
 <h2>Exercises</h2>
+<div class="exercise">
+<div class="eh"><span class="n">6.0</span><span class="ti">Scaffolded: LFCC from your log-mel code</span><span class="lvl">one hint</span></div>
+<div class="eb"><p>Turn your log-mel code from Exercise 5.0 into LFCC (20 linear filters, 20 cepstra, with Δ and ΔΔ) and check the shape against the ASVspoof 2019 LFCC baseline:
+(60, T).</p>
+<details class="reveal"><summary>The one hint</summary><div><p>Only the filter edges change: <code>np.linspace(0, 8000, 22)</code> instead of mel-spaced edges. Then log, DCT (keep 20), and stack c, Δc and ΔΔc along the feature axis: 3 × 20 = 60.</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">6.1</span><span class="ti">Build the 2019 LFCC front end</span><span class="lvl">implementation</span></div>
@@ -299,6 +361,16 @@ Why do real implementations not do this?</p>
 <p>Σ N<sub>k</sub> ≈ Q·f<sub>s</sub>·Σ 1/f<sub>k</sub> ≈ Q·f<sub>s</sub>·B/(f<sub>min</sub> ln 2) ≈ 138 × 16000 × 96/(15.625 × 0.693) ≈ 1.96 × 10<sup>7</sup> per frame (exact sum: 19,604,249), × 404 frames
 ≈ 7.9 × 10<sup>9</sup> complex MACs: thousands of times an STFT. Fast CQTs process one octave at a time with FFT-based kernels and decimate
 the signal by 2 between octaves, so low octaves are computed at a low sample rate.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">6.6</span><span class="ti">Open problem: does the evidence move with the generator?</span><span class="lvl">on your own</span></div>
+<div class="eb"><p>Repeat a sub-band study (§6.1) yourself: for each of four bands, train a small classifier on LFCCs computed from that band only, on two different
+generator families (for example, a HiFi-GAN-vocoded TTS set and a codec-language-model set). Does the most informative band stay the same?</p>
+<details class="reveal"><summary>Things to consider</summary><div>
+<p>Keep speakers disjoint between training and test, or the classifier learns voices. Expect the answer to depend on the generator: codec language models produce audio
+through a neural codec's decoder, whose artifacts need not sit where GAN vocoders' do. That dependence is the core argument for learned features.</p>
 </div></details>
 </div></div>
 

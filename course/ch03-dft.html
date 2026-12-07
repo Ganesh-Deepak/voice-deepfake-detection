@@ -18,6 +18,12 @@ What is hard about it is not the formula but its consequences: which frequencies
 tone smears across every bin, what zero padding does and does not buy, and why the FFT is fast. Each is derived
 here from the picture of Chapter 1: the DFT is a change of basis onto rotating phasors.</p>
 
+<div class="box history">
+<span class="t">Stage 2 of 3 · building intuition</span>
+<p style="margin-bottom:0">Pictures and predictions first, symbols second. If Chapter 1's "spin it backwards and add up" idea is comfortable, this chapter
+is that idea repeated for many frequencies at once, and nothing more.</p>
+</div>
+
 <div class="mn orient"><span class="k">Builds on</span><a href="ch01-sinusoids.html">Ch&nbsp;01</a> &mdash; correlation with e<sup>−jωn</sup>; orthogonal probes<br><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; frequency response is a Fourier transform<div class="sep"></div><span class="k">Leads to</span><a href="ch04-stft.html">Ch&nbsp;04</a> &mdash; the DFT applied frame by frame<div class="sep"></div><span class="k">Why this chapter</span>Every hand-crafted feature in anti-spoofing starts with |DFT|². Its resolution and its leakage decide what a feature can and cannot see.</div>
 
 <div class="box intuition">
@@ -34,7 +40,38 @@ O(<i>N</i> log <i>N</i>) by splitting even and odd samples recursively, 114× fe
 at N = 512. Multiplying DFTs is circular convolution, and energy is preserved (Parseval).</p>
 </div>
 
+<h2>Start here · a recipe card for a sound</h2>
+
+<p>A smoothie is a mix of ingredients; a recipe card lists how much of each went in. The <b>discrete Fourier transform</b> (DFT) writes such a card for a
+chunk of sound: "this much 0 Hz, this much 31.25 Hz, this much 62.5 Hz, …", one line per frequency in an evenly spaced list. Each line is Chapter 1's
+strobe test: spin the chunk backwards at that frequency and add up. Each line of the card is called a <b>bin</b>. The bar display on a music player is
+a DFT drawn live.</p>
+
+<p>Two numbers set up the card: the chunk length N (in samples) and the sampling rate f<sub>s</sub>. The bins are spaced f<sub>s</sub>/N apart: bin k means
+the frequency k·f<sub>s</sub>/N.</p>
+
+<div class="example">
+<span class="t">Worked example: the 1 kHz tone of Chapter 0, on a recipe card</span>
+<div class="step"><div class="i">1</div><div>Chunk: the 8 samples [1, 0.707, 0, −0.707, −1, −0.707, 0, 0.707] at f<sub>s</sub> = 8 kHz. Bins are 8000/8 = 1,000 Hz apart: bin 0 = 0 Hz, bin 1 = 1 kHz, bin 2 = 2 kHz, …</div></div>
+<div class="step"><div class="i">2</div><div>Do the strobe test for every bin (or call <code>np.fft.fft</code>). Magnitudes: [0, 4, 0, 0, 0, 0, 0, 4].</div></div>
+<div class="step"><div class="i">3</div><div>Read it: everything is in bin 1 (1 kHz), with size 4 = N/2 for an amplitude-1 cosine (Chapter 1's N/2 rule). Bin 7 is the mirror image, the "negative frequency" from Chapter 1; for real sounds the second half of the card always mirrors the first, which §3.2 explains.</div></div>
+</div>
+
+<div class="box intuition">
+<span class="t">Predict first</span>
+<p>Same chunk length and rate, but the tone is 1.5 kHz, halfway between bin 1 and bin 2. Will the card show one bar, two bars, or something else?</p>
+<details class="reveal"><summary>Answer</summary><div>
+<p>Something else: magnitudes [1.0, 2.40, 2.80, 1.19, 1.0, 1.19, 2.80, 2.40]. The energy shows up mostly in bins 1 and 2, but <b>every bin gets some</b>. A tone that
+does not fit a whole number of cycles in the chunk "leaks" across the card. This is called leakage (§3.3), and Chapter 4's windows exist to tame it.</p>
+</div></details>
+</div>
+
 <h2>3.1 · The DFT as a change of basis</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">N samples can be rewritten, exactly and without losing anything, as N bin values. It is like describing a point by "3 east, 4 north" instead of "5 at 53°": the same thing in a different set of directions. The DFT computes the new description; the inverse DFT turns it back.</p>
+</div>
+
 
 <p>Chapter 1 showed that the N probe phasors <span class="math">e<sup>j2πkn/N</sup></span>, k = 0…N−1, are
 orthogonal over N samples. N orthogonal vectors in an N-dimensional space form a <b>basis</b>: any signal of
@@ -77,6 +114,11 @@ f<sub>k</sub> = k · f<sub>s</sub> / N&nbsp;&nbsp;Hz,&nbsp;&nbsp;&nbsp; k = 0, 1
 (Chapter 0's folding again). <code>np.fft.fftfreq(N, 1/fs)</code> lists them in that order.</p>
 
 <h2>3.2 · Symmetry: why 257 bins, not 512</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">For a real sound the card is a mirror image of itself around the middle, so only the first half plus one line carries new information. For the common chunk of 512 samples that is 257 bins: 0 Hz up to exactly half the sampling rate (the Nyquist frequency of Chapter 0).</p>
+</div>
+
 
 <p>For real x, take the complex conjugate of X[N − k]:</p>
 
@@ -128,6 +170,11 @@ energy); a magnitude spectrum is |X[k]|; a log spectrum is either in dB.</p>
 </div>
 
 <h2>3.3 · Leakage: why a pure tone smears</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">The card only has lines for tones that fit a whole number of cycles in the chunk. Any other tone gets spread across neighbouring lines, as in the 1.5 kHz prediction above. Real voices almost never fit exactly, so every real spectrum has some leakage.</p>
+</div>
+
 
 <p>The DFT only probes frequencies with a whole number of cycles in N samples. Take a tone that does not fit,
 say f = 1015.625 Hz at f<sub>s</sub> = 16 kHz with N = 512: that is 32.5 cycles, exactly halfway between bins 32 and
@@ -166,6 +213,11 @@ windowed (Hann or Hamming) for this reason.</p>
 </div>
 
 <h2>3.4 · Resolution and zero padding</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">Two tones close in pitch can only be told apart if the chunk is long enough to see their difference build up. Adding zeros to the end of a chunk draws the card with more, finer lines, but it does not add any real ability to separate tones: it is a smoother drawing of the same blur.</p>
+</div>
+
 
 <p>Two different quantities get called "resolution" and they must be kept apart:</p>
 <ul>
@@ -206,6 +258,11 @@ about 2 × 40 = 80 Hz main-lobe half-width for a Hann window.</p>
 </div>
 
 <h2>3.5 · The FFT: the same answer, N log N</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">The FFT is not a different transform, just a fast way to compute the same card by reusing shared sub-sums. For 512 samples it needs a few thousand operations instead of a quarter of a million.</p>
+</div>
+
 
 <p>The matrix product costs N² complex multiplies. The Cooley–Tukey FFT splits the sum into even and odd samples
 (N a power of two):</p>
@@ -242,6 +299,11 @@ multiplies, costs <span class="math">(N/2) log<sub>2</sub>N</span>.</p>
 small primes are fastest. That, and not any property of speech, is why n_fft is 512 rather than 400.</p>
 
 <h2>3.6 · The convolution theorem</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">Chapter 2 said a filter scales each frequency by its own amount. On the recipe card that becomes simple: filtering is <b>multiplying each line of the card by the filter’s gain at that frequency</b>. Sliding-window mixing in time equals line-by-line multiplication in frequency.</p>
+</div>
+
 
 <p>Chapter 2 showed that an LTI system multiplies each frequency component by H. The discrete version, exactly:</p>
 
@@ -282,6 +344,16 @@ cepstra separate the vocal-tract filter from the source (Chapters 5 and 7).</p>
 </ul>
 
 <h2>Exercises</h2>
+<p>Start with the guided exercise; the last exercise has no hints.</p>
+
+<div class="exercise">
+<div class="eh"><span class="n">3.0</span><span class="ti">Guided: where does a note land on the card?</span><span class="lvl">guided</span></div>
+<div class="eb"><p>A 440 Hz tone (concert A) is analysed in chunks of N = 512 samples at 16 kHz. Which bin is nearest, what frequency does that bin stand for, and will there be leakage?</p>
+<details class="reveal"><summary>Hint 1 · bin spacing</summary><div><p>Bins are 16000 / 512 = 31.25 Hz apart, so bin k means 31.25·k Hz.</p></div></details>
+<details class="reveal"><summary>Hint 2 · divide</summary><div><p>440 / 31.25 = 14.08, so the nearest is <b>bin 14, which stands for 437.5 Hz</b>. Because 14.08 is not a whole number, the tone does not fit a whole number of cycles
+in the chunk and there is some leakage, mostly into bins 13 and 15. Check with <code>np.abs(np.fft.rfft(np.cos(2*np.pi*440*np.arange(512)/16000)))</code>.</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">3.1</span><span class="ti">Your own FFT, checked</span><span class="lvl">implementation</span></div>
@@ -332,6 +404,17 @@ pocketfft. <code>scipy.signal.fftconvolve</code> and <code>scipy.fft.next_fast_l
 <details class="reveal"><summary>Solution</summary><div>
 <p>Σ x² = (1/N)(|X[0]|² + 2Σ<sub>k=1</sub><sup>N/2−1</sup>|X[k]|² + |X[N/2]|²) for even N. The doubled bins stand for their missing conjugate twins;
 DC and Nyquist have none. Forgetting this inflates band energies near DC and Nyquist by 2× in hand-rolled features.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">3.6</span><span class="ti">Solo: how long must you listen?</span><span class="lvl">on your own</span></div>
+<div class="eb"><p>Two voices hum at 200 Hz and 210 Hz at the same time. What is the shortest chunk (in ms, at 16 kHz) whose DFT shows two separate peaks? Derive a rule, then
+confirm it numerically, with and without a Hann window (Chapter 4).</p>
+<details class="reveal"><summary>Answer</summary><div>
+<p>The bin spacing f<sub>s</sub>/N must be at most the 10 Hz gap, so N ≥ 1,600 samples = 100 ms; in practice about 1.5–2× that is needed to see a clear dip between
+the peaks, and more with a window, which widens each peak. The rule "to separate frequencies Δf apart you must listen for about 1/Δf seconds" is the time–frequency
+trade-off of Chapter 4.</p>
 </div></details>
 </div></div>
 

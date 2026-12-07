@@ -19,6 +19,14 @@ the source-filter product becomes a sum, then decorrelate the bands with a cosin
 each step, gives the exact matrix shapes, and explains why the same pipeline that made MFCC the standard for speech
 recognition is a <i>poor</i> choice for detecting fakes.</p>
 
+<div class="box history">
+<span class="t">Stage 3 of 3 · on your own</span>
+<p style="margin-bottom:0">You now have the foundation: samples (Ch 0), sinusoids and phasors (Ch 1), filters (Ch 2), the DFT (Ch 3) and the spectrogram (Ch 4).
+From this chapter on, each section opens with a <b>"Derive it yourself"</b> question that you can answer with those tools <i>before</i> reading the section.
+Give each one a real attempt, on paper or in numpy, then check. The section that follows is the full answer. If a question stalls you for more than
+ten minutes, read the section and come back to the question afterwards.</p>
+</div>
+
 <div class="mn orient"><span class="k">Builds on</span><a href="ch04-stft.html">Ch&nbsp;04</a> &mdash; the (K, T) power spectrogram<br><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; log turns products into sums<div class="sep"></div><span class="k">Leads to</span><a href="ch06-lfcc-cqcc.html">Ch&nbsp;06</a> &mdash; the same pipeline with linear and constant-Q bands<br><a href="ch15-hubert-wavlm.html">Ch&nbsp;15</a> &mdash; HuBERT's first targets are k-means clusters of 39-d MFCC<div class="sep"></div><span class="k">Why this chapter</span>Log-mel is the input of most TTS models and vocoders, so it is the representation the attacker optimises. Knowing what it discards tells you where fakes are free to be wrong.</div>
 
 <div class="box intuition">
@@ -34,7 +42,21 @@ gives the 4–8 kHz region only a handful of wide filters, so artifacts that liv
 why anti-spoofing moved to linear and constant-Q features.</p>
 </div>
 
+<h2>Your starting point</h2>
+<p>You can already turn a clip into a power spectrogram of shape (257, T): 257 frequency bins, 31.25 Hz apart, for each 10 ms frame. That is about 25,000 numbers per
+second, most of them describing detail that listeners cannot hear. This chapter builds the classic compression, <b>log-mel filterbanks and MFCCs</b>, in four
+moves: (1) group bins the way the ear does, (2) take a log, (3) decorrelate with a cosine transform, (4) add how features change over time. Keep one question in
+mind throughout, which §5.6 answers: <i>each move was designed to help recognise words; does it help or hurt detecting fakes?</i></p>
+
 <h2>5.1 · The mel scale</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>With m(f) = 2595 log<sub>10</sub>(1 + f/700), how many mel is the step from 100 to 200 Hz? Starting from 1,000 Hz, how far up in Hz must you go to make a step of the same size? What does that say about how an ear-like frequency axis should space its filters?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>100 → 200 Hz is 132.7 mel. From 1,000 Hz the same 132.7 mel takes you to 1,213 Hz: a 213 Hz step instead of 100 Hz. Equal steps in pitch are wider in Hz at high frequencies, so filters spaced equally in mel are narrow at the bottom and wide at the top.</p>
+</div></details>
+</div>
+
 
 <p>Listeners judge pitch distances unevenly: the step from 100 to 200 Hz sounds about as large as the step from 1,000
 to roughly 1,300 Hz, not as large as 1,000 to 1,100 Hz. The <b>mel</b> scale was fitted to such judgements. The form
@@ -60,6 +82,14 @@ compare.</p>
 </div>
 
 <h2>5.2 · The filterbank as a matrix</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Take 80 triangular filters with centres equally spaced in mel from 0 to 8 kHz (82 edge points, the centres are points 1 to 80). How many centres lie above 4 kHz, and how many below 1 kHz? Why is a filterbank naturally a matrix of shape (80, 257)?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>mel(8000) = 2840.0 and mel(4000) = 2146.1, so centres above 4 kHz are points i with i·2840.0/81 &gt; 2146.1, i.e. i = 62…80: <b>19 filters</b> cover the whole top half of the band. Below 1 kHz there are <b>28</b>. Each filter is a set of weights over the 257 bins, one row per filter; applying all of them to one frame is a matrix-vector product, and to a whole spectrogram a matrix product (80, 257) @ (257, T) = (80, T).</p>
+</div></details>
+</div>
+
 
 <p>To build M filters: place M + 2 points equally spaced in mel between f<sub>min</sub> and f<sub>max</sub>,
 convert them back to Hz, and let filter m be a triangle rising from point m to point m + 1 and falling to point m + 2.
@@ -109,6 +139,14 @@ via <code>torch.einsum("mk,bkt->bmt", fb, P)</code>.</p>
 </div>
 
 <h2>5.3 · The log: loudness and the source-filter split</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>A recording is replayed 6.02 dB louder (amplitude ×2). What happens to every mel band energy, and to every natural-log mel energy? Why is the second answer more convenient for a model?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>Power scales by 4 in every band. In log form each value rises by the same constant, ln 4 = 1.386. A constant offset is trivial to remove (subtract the mean over time) and does not change the shape of the spectrum; a multiplicative factor of 4 on raw energies is far harder for a model to ignore. §5.3 gives a second, deeper reason: the log turns "source × filter" into "source + filter".</p>
+</div></details>
+</div>
+
 
 <p>Two independent reasons put a log after the filterbank.</p>
 <ol>
@@ -122,6 +160,14 @@ A gain change also becomes an additive constant, which mean normalisation remove
 </ol>
 
 <h2>5.4 · The DCT and the cepstrum</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Continue the example: every log-mel value of a frame rises by 1.386 (M = 40 bands). With the orthonormal DCT of §5.4, which cepstral coefficients change, and by how much? (Hint: what does the DCT of a constant vector look like?)</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>A constant vector correlates only with the q = 0 cosine (which is constant); all other cosines sum to zero against it. So only c[0] changes, by √M × 1.386 = √40 × 1.386 = 8.77. Loudness lives in c[0]; spectral shape lives in c[1], c[2], …, which is why many systems drop or normalise c[0].</p>
+</div></details>
+</div>
+
 
 <p>Adjacent mel bands are strongly correlated (filters overlap by half, and spectral envelopes are smooth). The
 <b>discrete cosine transform</b> (type II) re-expresses the M log energies as weights on cosines of increasing
@@ -174,6 +220,14 @@ are largely pitch-independent.</p>
 </div>
 
 <h2>5.5 · Dynamics and normalisation: Δ, ΔΔ and CMVN</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Suppose a coefficient grows linearly over time, c<sub>t</sub> = a·t. Using the delta formula with W = 2, compute Δc<sub>t</sub> by hand. What should a sensible "rate of change" give?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>Σ<sub>n=1..2</sub> n(a(t+n) − a(t−n)) = Σ 2a n² = 2a(1 + 4) = 10a, divided by 2Σn² = 10: <b>Δc<sub>t</sub> = a</b>, exactly the slope. The formula is a least-squares slope fitted to 5 frames, so it returns the true rate for a straight line and a smoothed rate for real data.</p>
+</div></details>
+</div>
+
 
 <p>MFCCs describe one frame. Speech is also characterised by how frames change, so features are usually extended
 with regression <b>deltas</b> over ±W frames (W = 2 in HTK and Kaldi):</p>
@@ -194,6 +248,14 @@ excellent for recognition, which should ignore the channel, and double-edged for
 and codec traces are sometimes exactly the evidence.</p>
 
 <h2>5.6 · Why mel features underperform for spoofing</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Before reading: list each of the four moves above and decide whether it keeps or throws away (a) high-frequency detail, (b) pitch detail, (c) channel information. Which of these would a deepfake detector want to keep?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>Mel spacing gives the 4–8 kHz half of the band only 19 of 80 filters, blurring it; truncating to 13 cepstra removes pitch harmonics and fine detail; the log and CMVN remove gain and channel. A detector wants the high band and fine detail kept (that is where vocoder artifacts are), which motivates Chapter 6.</p>
+</div></details>
+</div>
+
 
 <p>Every design decision above serves <b>speech recognition</b>: keep what distinguishes phonemes (envelope,
 low and mid frequencies, perceptual scale), discard what does not (pitch detail, fine high-frequency structure,
@@ -244,6 +306,13 @@ lens inherits the attacker's blind spot.</p>
 </ul>
 
 <h2>Exercises</h2>
+<div class="exercise">
+<div class="eh"><span class="n">5.0</span><span class="ti">Scaffolded: build log-mel features from what you already have</span><span class="lvl">one hint</span></div>
+<div class="eb"><p>Using only numpy and your STFT from Chapter 4, compute an (80, T) log-mel spectrogram for a 1 s clip and check it against <code>vdd.dsp.log_mel</code>.</p>
+<details class="reveal"><summary>The one hint</summary><div><p>Power spectrogram P = |STFT|² of shape (257, T); filterbank F = <code>mel_filterbank(80, 512, 16000)</code> of shape (80, 257); features = log(F @ P + ε). Most mismatches
+come from a different window, a different padding rule (centre or not), or log10 versus natural log.</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">5.1</span><span class="ti">Reproduce torchaudio's MFCC</span><span class="lvl">implementation</span></div>
@@ -298,6 +367,17 @@ number of float32 values out, for log-mel 80, MFCC 39 and the raw power spectrog
 <p>Filterbank: 80 × 257 × 101 = 2.08 × 10<sup>6</sup> (sparse: about 2 × 257 × 101 = 5.2 × 10<sup>4</sup>, since each bin feeds at most two triangles).
 DCT 40 → 13: 13 × 40 × 101 = 5.3 × 10<sup>4</sup>. Deltas: 5 taps × 26 × 101 ≈ 1.3 × 10<sup>4</sup>. Outputs: log-mel 8,080; MFCC 3,939; power
 25,957 values. MFCC compresses the spectrogram 6.6× and is still smaller than the 16,000-sample waveform.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">5.6</span><span class="ti">Open problem: a filterbank for detection</span><span class="lvl">on your own</span></div>
+<div class="eb"><p>Design your own 80-filter bank for spoofing detection: choose the spacing, widths and frequency range, and justify each choice from §5.6 and Chapter 8. Compare it with
+mel and linear spacing using a simple classifier (logistic regression on time-averaged features) on a small ASVspoof subset.</p>
+<details class="reveal"><summary>Things to consider</summary><div>
+<p>There is no single right answer. Linear spacing (Chapter 6, LFCC) or an "inverse mel" that is fine at high frequencies are natural candidates. Keep the same
+number of filters so that the comparison isolates spacing. Check what happens when the test audio is band-limited to 4 kHz (Chapter 24): a bank that relies on the
+top band will fail there.</p>
 </div></details>
 </div></div>
 

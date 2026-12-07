@@ -35,6 +35,14 @@ Finally, decouple the model from the action: two thresholds give "block", "absta
 abstentions for error rates you choose.</p>
 </div>
 
+<div class="box history">
+<span class="t">If the signal processing here feels new</span>
+<p style="margin-bottom:0">This chapter uses four ideas from Part 0, each built there slowly from everyday examples: sampling rates and the 8 kHz telephone limit
+(<a href="ch00-sampling.html">Ch 0</a>, "Start here" and §0.2), μ-law rounding (<a href="ch00-sampling.html">Ch 0</a>, §0.3), filters that cut low or high
+frequencies (<a href="ch02-filters.html">Ch 2</a>, "Start here"), and what a spectrogram shows (<a href="ch04-stft.html">Ch 4</a>, "Start here"). Ten minutes with
+those sections makes everything below concrete.</p>
+</div>
+
 <h2>24.1 · What the phone network does to a voice</h2>
 
 <p>A call reaches a detector through a chain: the caller's device, a speech codec, packet transport (RTP) with jitter buffers and
@@ -128,15 +136,18 @@ pauses from dragging the measurement down.</p>
 <div class="box gotcha">
 <span class="t">Short clips and gating</span>
 <p style="margin-bottom:0">A clip shorter than one 400 ms block has no gated blocks, so integrated loudness is undefined. Our function then falls back to the
-ungated mean square of the K-weighted signal. Whatever rule you choose, apply the identical rule to training and test audio, and to both classes.</p>
+ungated mean square of the K-weighted signal; Pellav3's code falls back to the unweighted RMS level minus 0.691 dB below 0.4 s. Whatever rule you choose,
+apply the identical rule to training and test audio, and to both classes.</p>
 </div>
 
 <div class="example">
 <span class="t">A published anti-shortcut pipeline (Pellav3, November 2026)</span>
-<p>The Pellav3 model card describes its input as: resample to 16 kHz mono, remove the mean, 20 Hz zero-phase 2nd-order Butterworth high-pass,
-BS.1770 loudness normalisation to −23 LUFS, zero-pad to 4 s windows, and on long audio average 4 s windows every 2 s. Each step removes a
-pipeline difference the model could otherwise learn. (The same card notes there is no paper and the training data are undisclosed: treat the
-pipeline as a good recipe, and the model's scores with the caution of Chapter 25.)</p>
+<p>Pellav3's released inference code (<code>_upstream_pellav3_infer.py</code> on its model card) does, in order: decode to 16 kHz mono float; subtract the mean;
+a 20 Hz zero-phase 2nd-order Butterworth high-pass (only if the clip is longer than 30 ms); centre-crop to 4 s; measure BS.1770 integrated loudness, falling back to
+RMS level − 0.691 dB for clips under 0.4 s or when the gated measure is undefined; apply a gain to reach −23 LUFS, limited to ±40 dB and clipped to [−1, 1]; zero-pad to
+64,000 samples. Long audio is scored as 4 s windows every 2 s with the last window ending at the clip end, and the window logits are averaged. Every step removes a
+pipeline difference the model could otherwise learn. (There is no paper and the training data are undisclosed: treat the pipeline as a good recipe, and the
+model's scores with the caution of Chapter 25.)</p>
 </div>
 
 <h2>24.3 · Reverberation, overlap and neural codecs</h2>
@@ -260,13 +271,15 @@ fraction F of genuine callers are blocked, and t<sub>high</sub> so that at most 
 <h2>Exercises</h2>
 
 <div class="exercise">
-<div class="eh"><span class="n">24.1</span><span class="ti">Build a telephony degradation chain</span><span class="lvl">implementation</span></div>
-<div class="eb"><p>Write a function that takes 16 kHz audio and returns a narrowband version: resample to 8 kHz, <code>telephony_bandpass(…, "nb")</code>, G.711 A-law or μ-law
-round trip, optional random packet loss (zero 20 ms frames with probability p and repeat the previous frame as crude concealment), and resample back to 16 kHz.
-Measure the LFCC (Chapter 6) distance between clean and degraded versions of the same clip, and between two different clean speakers.</p>
+<div class="eh"><span class="n">24.1</span><span class="ti">Build a telephony degradation chain with real codecs</span><span class="lvl">implementation</span></div>
+<div class="eb"><p><code>vdd/codecs.py</code> runs real codecs through ffmpeg: G.711 μ-law and A-law, G.726 ADPCM, GSM-FR, G.722, Opus and MP3 in a stock ffmpeg build.
+AMR-NB, AMR-WB, G.729 and EVS have no encoder in stock ffmpeg; the table in the module names their reference implementations. Write a chain: pick a codec at
+random from <code>available()</code>, <code>codec_roundtrip</code>, then <code>packet_loss</code> with p ∈ [0, 0.05]. Measure the LFCC (Chapter 6) distance between clean and
+degraded versions of the same clip, and between two different clean speakers. Then compare <code>snr_db</code> for G.711 and GSM-FR.</p>
 <details class="reveal"><summary>What to expect</summary><div>
-<p>The channel distance is often comparable to or larger than the speaker distance in the high cepstral coefficients, which is why training without the channel transfers
-poorly. For real codecs (AMR, G.729, EVS) use ffmpeg or the reference codecs rather than this approximation.</p>
+<p>On a synthetic vowel G.711 keeps 37–40 dB waveform SNR and GSM-FR only about 16 dB, Opus at 12 kbit/s about 10 dB (<code>test_ch24_real_codecs</code>), yet all three are
+intelligible: parametric and perceptual codecs do not try to reproduce samples. The channel distance in high cepstral coefficients is often comparable to the speaker
+distance, which is why training without the channel transfers poorly. Apply the chain to both classes.</p>
 </div></details>
 </div></div>
 
@@ -320,7 +333,7 @@ narrows. Verify RT60 of your generated responses with <code>schroeder_rt60</code
 <li>X. Wang et al., "ASVspoof 5: evaluation of spoofing, deepfake, and adversarial attack detection using crowdsourced speech", <a href="https://arxiv.org/abs/2601.03944">arXiv:2601.03944</a> (codec conditions).</li>
 <li>A. Wald, "Sequential tests of statistical hypotheses", <i>Ann. Math. Stat.</i> 16, 1945 · M. R. Schroeder, "New method of measuring reverberation time", <i>JASA</i> 37, 1965.</li>
 <li>Pellav3 model card (Speech Anti-Spoofing Arena), <a href="https://huggingface.co/SpeechAntiSpoofingBenchmarks/Pellav3">huggingface.co/SpeechAntiSpoofingBenchmarks/Pellav3</a> (preprocessing description).</li>
-<li>Reference code: <code>vdd/dsp.py</code> (a_law_encode, highpass_zero_phase, telephony_bandpass, k_weighting, integrated_loudness, loudness_normalize), <code>vdd/augment.py</code> (synthetic_rir, schroeder_rt60, reverberate, abstention_thresholds), <code>vdd/stream.py</code>, <code>vdd/ssm.py</code> (mamba_stream_step) · tests: <code>tests/test_vdd.py</code> (test_ch24_*).</li>
+<li>Reference code: <code>vdd/dsp.py</code> (a_law_encode, highpass_zero_phase, telephony_bandpass, k_weighting, integrated_loudness, loudness_normalize), <code>vdd/augment.py</code> (synthetic_rir, schroeder_rt60, reverberate, abstention_thresholds), <code>vdd/stream.py</code>, <code>vdd/codecs.py</code> (real codecs via ffmpeg), <code>vdd/ssm.py</code> (mamba_stream_step) · tests: <code>tests/test_vdd.py</code> (test_ch24_*).</li>
 </ul>
 
 </main>

@@ -532,6 +532,58 @@ def test_ch27_provenance():
     assert close(ss_detect(np.r_[0.0, y[:-1]], 1234), 5.35, 0.01)                         # Ex 27.2: 1-sample desync
 
 
+def test_ch25_backends_from_released_code():
+    from vdd.backends import (sls_init, sls_forward, sls_params, nes2net_init, nes2net_forward, nes2net_params,
+                              bottle2neck_x_init, bottle2neck_x, pellav3_head_init, pellav3_head, pellav3_backend_params)
+    r = np.random.default_rng(0)
+    # SLS: fc1 input 67·341 = 22,847 fixes the crop at 201 frames; 23.4M back-end parameters
+    sp = sls_params()
+    assert sp["fc1"] == 22847 * 1024 + 1024 and sp["total"] == 23399429
+    lp, gate = sls_forward(0.1 * r.normal(size=(24, 2, 201, 1024)), sls_init(r))
+    assert lp.shape == (2, 2) and np.allclose(np.exp(lp).sum(1), 1) and gate.shape == (2, 24)
+    assert np.all((gate > 0) & (gate < 1))                       # independent sigmoid gates, not a softmax
+    # Nes2Net-X: no 1024->128 reduction, 511,014 parameters with SE ratio 1, T preserved
+    np_ = nes2net_params()
+    assert np_["per_block"] == 72307 and np_["total"] == 511014
+    blk = bottle2neck_x_init(r)
+    x = r.normal(size=(2, 128, 30))
+    assert bottle2neck_x(x, blk).shape == (2, 128, 30)
+    blk["conv3"] = (np.zeros_like(blk["conv3"][0]), np.zeros(128))
+    assert np.allclose(bottle2neck_x(x, blk), x)                 # zero last conv -> exact identity (residual)
+    assert nes2net_forward(r.normal(size=(2, 40, 1024)), nes2net_init(r)).shape == (2,)
+    # Pellav3: the two encoders plus this back end reproduce the released forward-path count exactly
+    xl = w2v_model_params(1280, 48, 5120, True, "layer")["total"] - 1280      # minus masked_spec_embed
+    wb = w2v_bert2_params()["total"] - 1024
+    assert pellav3_backend_params()["total"] == 1105228 and xl + wb + 1105228 == 1544093452
+    p = pellav3_head_init(r)
+    hx, hw = 0.1 * r.normal(size=(49, 2, 201, 1280)), 0.1 * r.normal(size=(25, 2, 200, 1024))
+    mw = np.ones((2, 200)); mw[1, 150:] = 0
+    both = pellav3_head(hx, hw, mw, p)
+    one = pellav3_head(hx[:, 1:], hw[:, 1:], mw[1:], p)
+    assert both.shape == (2,) and close(both[1], one[0], 1e-9)    # no BatchNorm: items are independent
+
+
+def test_ch24_real_codecs():
+    from vdd import codecs
+    if not codecs.ffmpeg_ok():
+        print("  (skipped: ffmpeg not installed)"); return
+    av = codecs.available()
+    x = source_filter_vowel(120, [(700, 80), (1220, 90), (2600, 120)], 16000, 32000)
+    x = 0.5 * x / np.max(np.abs(x))
+    from scipy.signal import resample_poly
+    x8 = resample_poly(resample_poly(x, 1, 2), 2, 1)                 # what an 8 kHz channel can carry
+    snr = {}
+    for k in ("g711_mu", "g711_a", "gsm_fr", "opus_nb"):
+        if av[k]:
+            y = codecs.codec_roundtrip(x, 16000, codecs.CODECS[k])
+            assert y.shape == x.shape
+            snr[k] = codecs.snr_db(x8 if codecs.CODECS[k].fs == 8000 else x, y)
+    if "g711_mu" in snr and "gsm_fr" in snr:
+        assert snr["g711_mu"] > 35 and snr["g711_a"] > 35 and snr["gsm_fr"] < 25   # waveform vs parametric
+    y, lost = codecs.packet_loss(x, 16000, 0.1, np.random.default_rng(0))
+    assert lost.shape == (100,) and y.shape == x.shape
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     bad = 0

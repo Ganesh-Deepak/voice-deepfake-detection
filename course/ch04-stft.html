@@ -19,6 +19,12 @@ waveform into a <span class="shp">(<b data-axis="headdim">K</b>, <b data-axis="t
 difficulty is that every parameter (window shape, window length, hop, n_fft, padding) changes what the grid can
 show, and libraries choose defaults silently. This chapter does the arithmetic for each one.</p>
 
+<div class="box history">
+<span class="t">Stage 2 of 3 · building intuition</span>
+<p style="margin-bottom:0">The last stage-2 chapter. By its end you should be able to look at a spectrogram and say roughly what is happening in the sound,
+which is the single most useful skill in this field. Chapters 5–7 then hand more of the reasoning over to you.</p>
+</div>
+
 <div class="mn orient"><span class="k">Builds on</span><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; the DFT, leakage and resolution<div class="sep"></div><span class="k">Leads to</span><a href="ch05-mel-mfcc.html">Ch&nbsp;05</a> &mdash; filterbanks act on the power STFT<br><a href="ch13-wav2vec2.html">Ch&nbsp;13</a> &mdash; a learned version with a 25 ms window and 20 ms hop<div class="sep"></div><span class="k">Why this chapter</span>The STFT is the input of every hand-crafted feature and of spectrogram-based detectors. Its shape is the first shape you must get right.</div>
 
 <div class="box intuition">
@@ -34,7 +40,41 @@ product is bounded below. With overlapping windows that satisfy an overlap-add c
 invertible. Detectors take |S|², often its log, and almost never the phase.</p>
 </div>
 
+<h2>Start here · sheet music for any sound</h2>
+
+<p>A DFT of a whole sentence gives one recipe card for everything said: the "s" of one word and the "o" of another are mixed together, and you cannot tell
+which came when. But a voice changes its recipe every few hundredths of a second. So we do what a flip book does: cut the sound into <b>short, overlapping
+slices</b> (typically 25 ms long, a new one every 10 ms), write a recipe card for each slice, and stand the cards side by side in time order. The result is a
+<b>spectrogram</b>, the "sheet music" of a sound: time runs left to right, frequency bottom to top, and brightness shows how much energy each frequency has at
+each moment. The whole procedure is the <b>short-time Fourier transform</b> (STFT).</p>
+
+<div class="example">
+<span class="t">Worked example: how big is the picture of one second of speech?</span>
+<div class="step"><div class="i">1</div><div>One second at 16 kHz is 16,000 samples. Slices of 25 ms = 400 samples, a new slice every 10 ms = 160 samples.</div></div>
+<div class="step"><div class="i">2</div><div>How many slices fit? The first starts at 0; the last must end by sample 16,000, so it starts by 15,600. Starts at 0, 160, 320, …, 15,520: 1 + ⌊15,600 / 160⌋ = <b>98 slices</b>.</div></div>
+<div class="step"><div class="i">3</div><div>Each slice gets a 512-point DFT (the 400 samples plus 112 zeros), giving 257 useful bins, 31.25 Hz apart (Chapter 3).</div></div>
+<div class="step"><div class="i">4</div><div>The picture is a grid of <b>257 frequencies × 98 moments</b>, about 25,000 numbers for one second of speech.</div></div>
+</div>
+
+<p>One more ingredient. Cutting a slice out abruptly creates a sudden jump at both of its edges, and a sudden jump sounds like a click that spreads energy over
+all frequencies (more leakage, Chapter 3). So each slice is faded in and out with a smooth bump-shaped <b>window</b> before its DFT. §4.2 compares windows.</p>
+
+<div class="box intuition">
+<span class="t">Predict first</span>
+<p>Picture the spectrogram of someone saying a long "aaaa" and then a long "ssss". What pattern does each make?</p>
+<details class="reveal"><summary>Answer</summary><div>
+<p>"aaaa" is voiced: the vocal folds vibrate at a pitch (say 120 Hz), so the spectrogram shows <b>evenly spaced horizontal stripes</b> at 120, 240, 360 Hz, …
+(harmonics), brighter in a few broad bands (the formants that make it an "a", Chapter 7). "ssss" is a hiss of air through teeth: <b>no stripes</b>, just a
+fuzzy bright region mostly above about 4 kHz. Speech is a sequence of such patterns, and vocoders and TTS systems have to reproduce them convincingly.</p>
+</div></details>
+</div>
+
 <h2>4.1 · Framing: from N samples to T frames</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">This section turns the slice-counting of the worked example into a formula, including the options libraries offer for the edges (padding the start and end so the first slice is centred on sample 0). The frame count is easy to get off by one; detectors break when it is.</p>
+</div>
+
 
 <p>Pick a window length (how many samples per frame) and a hop (how far the next frame starts). The standard
 speech choice is 25 ms windows every 10 ms, so at 16 kHz <code>win_length = 400</code> and <code>hop = 160</code>,
@@ -64,6 +104,11 @@ that concatenates features from two libraries. Write down <code>center</code> ev
 <div data-viz="stft"></div>
 
 <h2>4.2 · Windows: what a taper buys</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">A window is the fade-in and fade-out applied to each slice. Sharper fades (or none) keep the peak of a tone narrow but let it leak far; gentle fades (Hann, Hamming) stop the far leakage at the price of a slightly wider peak. Speech work almost always uses Hann or Hamming.</p>
+</div>
+
 
 <p>Chapter 3 showed that cutting a frame out of a longer signal multiplies it by a rectangle, and the rectangle's
 spectrum (with −13 dB side lobes) is convolved with the true spectrum. A window that tapers smoothly to zero at both
@@ -113,6 +158,11 @@ a sinusoid's energy is spread over ±2 bins instead of ±1.</p>
 </div>
 
 <h2>4.3 · The STFT, and its shape at every step</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">The STFT is just "slice, fade, DFT" applied to every slice, with the results stacked into a grid. Most detectors then keep only the size of each number (not its angle) and take the logarithm, because loudness is perceived on a log scale.</p>
+</div>
+
 
 <div class="mathblock">
 S[k, t] = <span class="op">Σ</span><sub>n=0</sub><sup>n_fft−1</sup> w̃[n] · x̃[t·hop + n] · e<sup>−j2πkn/n_fft</sup>
@@ -157,6 +207,21 @@ was zero-padded or the generator emitted exact zeros, and can learn "this clip i
 </div>
 
 <h2>4.4 · The time-frequency trade-off</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">A short slice tells you precisely <i>when</i> but only roughly <i>what pitch</i>; a long slice the reverse. This is a property of waves, not a limitation of the algorithm: to measure a frequency you must watch the wave for a few cycles.</p>
+</div>
+
+<div class="box intuition">
+<span class="t">Predict first</span>
+<p>You analyse the "aaaa" above twice: with long 64 ms slices and with short 4 ms slices. In which spectrogram are the pitch stripes visible, and what does the other one show instead?</p>
+<details class="reveal"><summary>Answer</summary><div>
+<p>The long slices resolve frequency finely (bins 1000/64 ≈ 16 Hz apart, enough to separate harmonics 120 Hz apart), so the <b>stripes are visible</b> ("narrowband"
+spectrogram). The 4 ms slices are shorter than one 8.3 ms pitch period, so they cannot see the stripes; instead each glottal pulse shows up as a <b>thin vertical
+line</b> ("wideband" spectrogram). You cannot have both at once; this section explains why.</p>
+</div></details>
+</div>
+
 
 <p>A short window localises events in time but has a wide main lobe (poor frequency resolution); a long window
 does the opposite. The trade is not a property of the FFT but of signals: a function cannot be narrow in both time
@@ -185,6 +250,11 @@ This is one argument for multi-resolution features, and for constant-Q transform
 windows for low frequencies and short ones for high frequencies.</p>
 
 <h2>4.5 · Inverting the STFT: overlap-add</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">Because the slices overlap and the fades are chosen to add up to a constant, you can rebuild the original sound exactly by putting the slices back where they came from and adding. Vocoders that generate audio from a spectrogram rely on this, and so do the artifacts they leave when the spectrogram they produce is not one that any real sound could have.</p>
+</div>
+
 
 <p>Each frame's inverse DFT gives back the windowed segment (zero-padding and all). Add the segments back at their
 hops, weighting each by the window again, and divide by the total window weight at each sample:</p>
@@ -241,6 +311,11 @@ STFT domain. Phase-based and raw-waveform detectors are sensitive to the traces 
 </div>
 
 <h2>4.6 · What an STFT costs</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">One FFT per slice, about 100 slices per second: cheap next to a neural network, but worth knowing when you process thousands of hours.</p>
+</div>
+
 
 <p>Per frame: one windowing (n_fft multiplies) and one real FFT (about (n_fft/2)·log<sub>2</sub>(n_fft) complex
 multiplies). For 1 s at hop 160, that is 101 × (512 + 2,304) ≈ 284,000 multiplies, nothing next to a neural
@@ -256,6 +331,16 @@ waveform. This is why datasets store waveforms and compute features on the fly.<
 </ul>
 
 <h2>Exercises</h2>
+<p>Start with the guided exercise; the final one has no hints.</p>
+
+<div class="exercise">
+<div class="eh"><span class="n">4.0</span><span class="ti">Guided: the shape of a training crop's spectrogram</span><span class="lvl">guided</span></div>
+<div class="eb"><p>A detector takes 64,600-sample crops at 16 kHz and computes an STFT with 400-sample windows, a 160-sample hop, n_fft = 512 and no edge padding. What is the shape of the magnitude spectrogram?</p>
+<details class="reveal"><summary>Hint 1 · count slices</summary><div><p>T = 1 + ⌊(64,600 − 400) / 160⌋ = 1 + ⌊401.25⌋ = <b>402</b>.</p></div></details>
+<details class="reveal"><summary>Hint 2 · count bins</summary><div><p>A 512-point DFT of a real signal keeps 512/2 + 1 = <b>257</b> bins. The spectrogram is (257, 402), or (B, 257, 402) for a batch. The same 402 frames reappear in
+Chapter 25 as the input of w2v-BERT 2.0, before it stacks them in pairs to 201.</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">4.1</span><span class="ti">Match librosa exactly</span><span class="lvl">implementation</span></div>
@@ -309,6 +394,17 @@ the quietest real frames. Then add Gaussian dither at −90 dBFS and repeat.</p>
 <details class="reveal"><summary>What to expect</summary><div>
 <p>Without dither: padded frames are exactly −23.03 in every bin (the edges of the padding mix in a little reflected signal), a spike far
 below any real frame. With dither the spike disappears into a low, noise-like floor. The model can no longer read "padding" off the feature.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">4.6</span><span class="ti">Solo: settings to catch a splice</span><span class="lvl">on your own</span></div>
+<div class="eb"><p>A partial deepfake (Chapter 26) has a 5 ms discontinuity where a synthetic word was pasted in. Choose window and hop lengths that make it visible in a spectrogram,
+justify the choice with the time–frequency trade-off, and test it on a real recording with a splice you make yourself.</p>
+<details class="reveal"><summary>One possible answer</summary><div>
+<p>Use short windows (about 5 ms, 80 samples) and a short hop (1–2.5 ms) so that at least one slice falls mostly on the joint; the splice then shows as a thin vertical
+line of broadband energy. The price is poor frequency resolution (bins about 200 Hz apart), which is fine for finding a click but useless for pitch. Splice with a 5 ms
+crossfade (Chapter 26) and the line almost disappears, which is why neural speech editors are hard to catch.</p>
 </div></details>
 </div></div>
 

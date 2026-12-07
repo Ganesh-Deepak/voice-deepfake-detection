@@ -18,6 +18,13 @@ unnecessary abstraction for a real-valued signal. This chapter shows why they ar
 description: a sinusoid is a point rotating in a plane, and the plane is the complex plane. Once that clicks,
 amplitude, phase, frequency and the "correlate with a sinusoid" idea behind the DFT are all one picture.</p>
 
+<div class="box history">
+<span class="t">Stage 1 of 3 · hand in hand</span>
+<p style="margin-bottom:0">This chapter still assumes nothing beyond school trigonometry, and you may have forgotten even that: the "Start here" section rebuilds
+angles, circles and complex numbers from pictures. Complex numbers are the one genuinely new tool in Part 0. Take this chapter slowly; every later
+chapter leans on it.</p>
+</div>
+
 <div class="mn orient"><span class="k">Builds on</span><a href="ch00-sampling.html">Ch&nbsp;00</a> &mdash; ω = 2πf/f<sub>s</sub> in radians per sample<div class="sep"></div><span class="k">Leads to</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; filters scale and rotate each phasor<br><a href="ch03-dft.html">Ch&nbsp;03</a> &mdash; the DFT is an inner product with phasors<div class="sep"></div><span class="k">Why this chapter</span>The rest of Part 0 is unreadable without e<sup>jωn</sup>. This is the chapter that makes it ordinary.</div>
 
 <div class="box intuition">
@@ -32,7 +39,82 @@ its phasor by <i>e</i><sup>−<i>jωd</i></sup>. To find how much of a frequency
 the phasor of the ω component. That sum is the Fourier transform.</p>
 </div>
 
+<h2>Start here · circles, wheels and spinning arrows</h2>
+
+<h3>Step 1 · Measuring angles in radians</h3>
+<p>Draw a circle of radius 1. Walk around its edge: a full lap is 2π ≈ 6.283 units of distance. A <b>radian</b> measures an angle by the distance you walked
+along that unit circle. So a full turn (360°) is 2π radians, half a turn (180°) is π, a quarter turn (90°) is π/2. Nothing deeper than a change of units, like
+metres versus feet; maths and code use radians because the formulas come out cleaner.</p>
+
+<h3>Step 2 · A sinusoid is the height of a point going round a wheel</h3>
+<p>Sit on a Ferris wheel of radius 10 m that turns once every 40 s, and start at the very top. Your height relative to the hub is:</p>
+<div class="tw">
+<table>
+<thead><tr><th class="num">time (s)</th><th class="num">0</th><th class="num">5</th><th class="num">10</th><th class="num">20</th><th class="num">30</th><th class="num">40</th></tr></thead>
+<tbody>
+<tr><td>angle turned</td><td class="num">0</td><td class="num">45° (π/4)</td><td class="num">90° (π/2)</td><td class="num">180° (π)</td><td class="num">270°</td><td class="num">360° (2π)</td></tr>
+<tr><td>height = 10 cos(angle)</td><td class="num">10</td><td class="num">7.07</td><td class="num">0</td><td class="num">−10</td><td class="num">0</td><td class="num">10</td></tr>
+</tbody>
+</table>
+</div>
+<p>Plot height against time and you get the smooth up-and-down curve of a cosine. That is all a sinusoid is: <b>the shadow of something going round in a
+circle at a steady speed</b>. A pure tone is the air pressure doing exactly this.</p>
+
+<h3>Step 3 · Three dials describe every sinusoid</h3>
+<ul>
+<li><b>Amplitude A</b>: the radius of the wheel. Here 10 m. For sound: loudness.</li>
+<li><b>Frequency</b>: how fast it turns. Here 1/40 turn per second. For sampled sound we count the angle turned per sample, ω (radians per sample).</li>
+<li><b>Phase φ</b>: where on the wheel you got on. We started at the top (φ = 0); getting on at the side would shift the whole curve earlier or later.</li>
+</ul>
+<p>So "A cos(ωn + φ)" reads: <i>a wheel of radius A, turning ω radians per sample, that started at angle φ; take its height at sample n</i>.</p>
+
+<h3>Step 4 · Points on a flat sheet are complex numbers</h3>
+<p>To describe a point on the wheel completely you need two numbers, its horizontal position and its height. Engineers pack the pair into one object called a
+<b>complex number</b>, written a + jb: a is how far right, b is how far up, and the letter j just marks "this is the up part". (Mathematicians write i; engineers
+use j because i means electric current.) The point (3, 4) is 3 + 4j. Its <b>length</b> (distance from the centre) is √(3² + 4²) = 5 and its <b>angle</b>
+is about 53°.</p>
+<p>The one rule to remember: <b>multiplying complex numbers multiplies their lengths and adds their angles.</b> Multiplying by j (length 1, angle 90°)
+rotates any point a quarter turn. Doing it twice rotates a half turn, which points the other way: that is why j × j = −1. It is not mysterious; it is
+"two quarter-turns make a U-turn".</p>
+
+<div class="example">
+<span class="t">Worked by hand: multiplying by rotating</span>
+<div class="step"><div class="i">1</div><div>(1 + j): length √2, angle 45°. Square it by the rule: length √2 × √2 = 2, angle 45° + 45° = 90°, which is the point straight up at height 2: <b>2j</b>.</div></div>
+<div class="step"><div class="i">2</div><div>Check with algebra: (1 + j)(1 + j) = 1 + j + j + j² = 1 + 2j − 1 = <b>2j</b>. Same answer.</div></div>
+<div class="step"><div class="i">3</div><div>(3 + 4j) × j = 3j + 4j² = −4 + 3j. The point (3, 4) rotated a quarter turn anticlockwise is (−4, 3). Its length is still 5.</div></div>
+</div>
+
+<h3>Step 5 · e<sup>jθ</sup> is just a name for an arrow</h3>
+<p>You will see e<sup>jθ</sup> everywhere. Read it as <b>"the point of length 1 at angle θ"</b>, which is cos θ + j sin θ (Euler's formula). You do not need
+to know why e appears in order to use it. Two consequences follow straight from Step 4: e<sup>jα</sup> × e<sup>jβ</sup> = e<sup>j(α+β)</sup> (angles add),
+and A e<sup>jθ</sup> is the point of length A at angle θ. A <b>spinning arrow</b> that turns ω radians every sample is e<sup>jωn</sup>; the wheel of Step 2 is
+its horizontal shadow.</p>
+
+<h3>Step 6 · Why spinning arrows let us find frequencies</h3>
+<p>Here is the idea the whole Fourier transform rests on, as a picture. A ceiling fan lit by a strobe light flashing at exactly the fan's rotation rate
+appears to <b>stand still</b>. Flash at any other rate and it still appears to turn. Now take a signal and "spin it backwards" at some trial frequency
+(multiply by e<sup>−jωn</sup>). The part of the signal at exactly that frequency stops spinning: its arrows all point the same way, so adding them up gives
+a big total. Every other part keeps turning: its arrows point every which way and add up to roughly nothing. <b>The size of the total tells you how much of
+that frequency the signal contains; its angle tells you the phase.</b> Sections 1.2 and 1.3 make this precise.</p>
+
+<div class="box intuition">
+<span class="t">Check yourself before going on</span>
+<ol>
+<li>How many radians is 3/4 of a turn?</li>
+<li>What are the length and angle of −2 (the point (−2, 0))?</li>
+<li>Using "lengths multiply, angles add", what is (2e<sup>j·30°</sup>) × (3e<sup>j·60°</sup>)?</li>
+</ol>
+<details class="reveal"><summary>Answers</summary><div>
+<p>(1) 3π/2 ≈ 4.712. (2) Length 2, angle 180° (π). (3) 6e<sup>j·90°</sup> = 6j, the point straight up at height 6.</p>
+</div></details>
+</div>
+
 <h2>1.1 · The three numbers of a sinusoid</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">This is Step 3 written with symbols. The new piece of information: a delay is the same as getting on the wheel at a different place, so <b>delaying a sinusoid changes only its phase</b>, and a fast wheel turns further during the same delay than a slow one.</p>
+</div>
+
 
 <div class="mathblock">
 x[n] = A cos(ω n + φ)
@@ -52,6 +134,11 @@ falls linearly with frequency (Chapter 2), and why "group delay" features measur
 frequency (Chapter 6).</p>
 
 <h2>1.2 · Complex numbers as rotations</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">Steps 4 and 5 in symbols. The key trick: a real up-and-down cosine equals the average of two arrows spinning in opposite directions (their vertical parts cancel, their horizontal parts add). That is why every real sound has a mirror-image “negative frequency”, which you will meet again in Chapter 3.</p>
+</div>
+
 
 <p>A complex number <span class="math">z = a + jb</span> is a point (a, b) in the plane. Engineers write
 <span class="math">j</span> for √−1 because <span class="math">i</span> is current. Its <b>magnitude</b> is
@@ -120,6 +207,11 @@ DFT bins.</p>
 </div>
 
 <h2>1.3 · Measuring "how much of frequency ω": the inner product</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">This is the strobe-light idea of Step 6 done with numbers: multiply each sample by an arrow spinning backwards at ω, and add. Matching frequency: the arrows line up and the sum is big. Any other frequency: the arrows go round and cancel. Work through the 4-sample example with a pencil; it is small enough.</p>
+</div>
+
 
 <p>Here is the question the whole of Part 0 is built to answer: given a signal <span class="math">x[n]</span>,
 how much of it is a sinusoid at frequency ω, and with what phase? The answer is to <b>correlate</b> it with a
@@ -183,6 +275,11 @@ the same frequency correlates to zero with a cosine. The complex probe correlate
 </div>
 
 <h2>1.4 · Instantaneous phase and frequency</h2>
+<div class="box intuition">
+<span class="t">In plain words</span>
+<p style="margin-bottom:0">Real voices glide in pitch. Instead of one fixed speed, imagine the wheel speeding up and slowing down; the instantaneous frequency is its speed right now, measured as how far the angle advanced since the last sample.</p>
+</div>
+
 
 <p>Real speech is not a fixed sinusoid: pitch glides, formants move. The phasor picture still works locally.
 If a signal is <span class="math">A(n) cos(θ(n))</span> with slowly varying <span class="math">A</span> and
@@ -234,6 +331,18 @@ the waveform contains it.</p>
 </ul>
 
 <h2>Exercises</h2>
+<p>Begin with the guided exercise; open one hint at a time and stop as soon as you can finish on your own.</p>
+
+<div class="exercise">
+<div class="eh"><span class="n">1.0</span><span class="ti">Guided: read amplitude and phase off four samples</span><span class="lvl">guided</span></div>
+<div class="eb"><p>The signal x = [0, 1, 0, −1] repeats every 4 samples. Use one spinning arrow to find its amplitude A and phase φ, so that x[n] = A cos(ωn + φ).</p>
+<details class="reveal"><summary>Hint 1 · which frequency?</summary><div><p>It repeats every 4 samples, so the wheel turns a full circle (2π) in 4 samples: ω = 2π/4 = π/2 radians (90°) per sample.</p></div></details>
+<details class="reveal"><summary>Hint 2 · the backwards-spinning probe</summary><div><p>e<sup>−jωn</sup> for n = 0, 1, 2, 3 turns −90° each step: [1, −j, −1, j].</p></div></details>
+<details class="reveal"><summary>Hint 3 · multiply and add</summary><div><p>0·1 + 1·(−j) + 0·(−1) + (−1)·(j) = −j − j = <b>−2j</b>.</p></div></details>
+<details class="reveal"><summary>Hint 4 · read the answer</summary><div><p>The length of −2j is 2; divide by N/2 = 2 (§1.3 explains the N/2): <b>A = 1</b>. The angle of −2j (straight down) is −90° = −π/2: <b>φ = −π/2</b>.
+Check: cos(πn/2 − π/2) = sin(πn/2) = [0, 1, 0, −1]. The signal is a sine, which is a cosine that got on the wheel a quarter turn late.</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">1.1</span><span class="ti">Phasor arithmetic</span><span class="lvl">essential</span></div>
@@ -286,6 +395,16 @@ an FFT that assumes the signal is periodic) suffers edge effects. Converting: f 
 <details class="reveal"><summary>Solution</summary><div>
 <p>W W<sup>H</sup> = 8 I. Each probe has squared norm N = 8 with itself and zero inner product with every other. So W/√8 is
 unitary: its inverse is its conjugate transpose, which is the inverse DFT up to the 1/N factor.</p>
+</div></details>
+</div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">1.6</span><span class="ti">Solo: what a one-sample delay does to every frequency</span><span class="lvl">on your own</span></div>
+<div class="eb"><p>Take x = [0, 1, 0, −1, 0, 1, 0, −1] and the same signal delayed by one sample. Measure the phase of each at ω = π/2 with the method of Exercise 1.0.
+Then predict, without computing, the phase change that a one-sample delay causes at ω = π/4 and at ω = π, and check with numpy.</p>
+<details class="reveal"><summary>Answer</summary><div>
+<p>A delay of d samples multiplies the phasor by e<sup>−jωd</sup>, so the phase drops by ωd: −π/2 at ω = π/2, −π/4 at ω = π/4, −π at ω = π. The phase shift grows in
+proportion to frequency, which is why a delay appears as a straight sloping line in a plot of phase against frequency (Chapter 2).</p>
 </div></details>
 </div></div>
 

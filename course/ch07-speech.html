@@ -19,6 +19,12 @@ formants. Linear prediction turns that model into an algorithm that recovers the
 a small linear system with an explicit recursion. Along the way it names the properties (pitch micro-variation,
 glottal pulse shape, breath, formant dynamics) that synthetic speech has historically got wrong.</p>
 
+<div class="box history">
+<span class="t">Stage 3 of 3 · on your own</span>
+<p style="margin-bottom:0">The last chapter of Part 0 applies everything to the instrument that produces speech. You have every tool you need: sinusoids and
+harmonics (Ch 1), IIR filters with poles (Ch 2), spectra (Ch 3–4) and the cepstrum (Ch 5). Try each "Derive it yourself" question before reading the section.</p>
+</div>
+
 <div class="mn orient"><span class="k">Builds on</span><a href="ch02-filters.html">Ch&nbsp;02</a> &mdash; IIR filters, poles as resonances<br><a href="ch05-mel-mfcc.html">Ch&nbsp;05</a> &mdash; the cepstrum separates source and filter<div class="sep"></div><span class="k">Leads to</span><a href="ch08-deepfakes.html">Ch&nbsp;08</a> &mdash; how generators model source and filter<div class="sep"></div><span class="k">Why this chapter</span>Every voice deepfake is a model of this physics. Knowing the physics tells you which approximations to look for.</div>
 
 <div class="box intuition">
@@ -36,6 +42,14 @@ too regular, too smooth, or wrong in phase. Those regularities are what early co
 </div>
 
 <h2>7.1 · The apparatus as a signal chain</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Model a voice as a buzzer (the vocal folds) feeding a tube (throat and mouth). (a) The folds snap shut 120 times a second: what does the buzzer&apos;s spectrum look like? (b) The tube rings at a few preferred frequencies: which kind of filter from Chapter 2 has that behaviour? (c) What do you therefore expect to see in a spectrogram of a vowel?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>(a) A periodic buzz at 120 Hz contains only its harmonics: 120, 240, 360 Hz, …, usually weaker at higher frequencies. (b) An IIR filter with <b>poles</b>: resonances where the feedback reinforces itself. (c) Horizontal stripes at the harmonics (source), brighter in a few broad bands at the poles (filter): exactly the "aaaa" pattern of Chapter 4. The bright bands are the formants.</p>
+</div></details>
+</div>
+
 
 <div class="tw">
 <table>
@@ -60,6 +74,14 @@ x[n] = (g ∗ v ∗ r)[n]&nbsp;&nbsp;&nbsp;⟹&nbsp;&nbsp;&nbsp; log|X(e<sup>jω
 <b>envelope</b> comes from the tract.</p>
 
 <h3>Formants from a tube</h3>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>A tube closed at one end and open at the other resonates when its length holds a quarter wavelength, three quarters, five quarters, and so on. With sound speed c ≈ 350 m/s and a 17.5 cm tract, compute the first three resonances. What happens for a 14.5 cm tract?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>Wavelengths 4L, 4L/3, 4L/5 give F<sub>n</sub> = (2n − 1)c/(4L): 350/0.7 = <b>500 Hz</b>, then 1,500 and 2,500 Hz. A 14.5 cm tract scales them all by 17.5/14.5: 603, 1,810, 3,017 Hz. Anatomy sets the scale of the formants; the vowel sets their pattern.</p>
+</div></details>
+</div>
+
 
 <p>A uniform tube of length L, closed at the glottis and open at the lips, resonates where its length is an odd number
 of quarter wavelengths:</p>
@@ -93,6 +115,14 @@ the scale; the phoneme sets the pattern. Voice conversion has to change the firs
 </div>
 
 <h2>7.2 · Linear prediction, derived</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>If speech really is the output of an all-pole filter of order p driven by a source e[n], write x[n] in terms of earlier samples. What does that suggest about predicting each sample from the previous p, and how would you choose the p coefficients from data?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>The IIR equation is x[n] = Σ<sub>k=1..p</sub> a<sub>k</sub> x[n−k] + e[n]: each sample is a weighted sum of the previous p plus a new kick. So predict x[n] by that sum, and choose the a<sub>k</sub> that minimise the squared prediction error over a frame. Setting the derivatives to zero gives p linear equations in the autocorrelation of the frame, which §7.2 derives and Levinson&apos;s algorithm solves.</p>
+</div></details>
+</div>
+
 
 <p>If the tract is an all-pole filter of order p driven by a source e[n], its output satisfies the IIR equation of
 Chapter 2:</p>
@@ -170,6 +200,14 @@ same; what changed is who chooses the coefficients and how much the state can ho
 </div>
 
 <h2>7.3 · Pitch, and the irregularities of real voices</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>A voiced frame at 16 kHz has F0 = 125 Hz. At what lag (in samples and in ms) will its autocorrelation have its first strong peak after lag 0, and why might an algorithm wrongly report 62.5 Hz or 250 Hz?</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>One period is 16,000/125 = <b>128 samples = 8 ms</b>; the signal resembles itself shifted by one period. It also resembles itself at two periods (256 samples, read as 62.5 Hz), and a strong second harmonic can make half a period look similar (64 samples, 250 Hz). These "octave errors" are why practical pitch trackers add corrections.</p>
+</div></details>
+</div>
+
 
 <p>Pitch (F0) can be estimated from the autocorrelation of a frame (the first strong peak after lag 0 is near one
 period), from the cepstrum (a peak at quefrency 1/F0, Chapter 5), or from the LPC residual's spike spacing. Robust
@@ -192,6 +230,14 @@ output of a model, and its source is a learned approximation: the regularities a
 systems, especially at high frequencies and in phase.</p>
 
 <h2>7.4 · Voiced, unvoiced and silent frames</h2>
+<div class="box intuition">
+<span class="t">Derive it yourself</span>
+<p>Using only frame energy and zero-crossing rate (how often the waveform changes sign), sketch a rule that separates silence, unvoiced speech ("s", "f") and voiced speech ("a", "m").</p>
+<details class="reveal"><summary>Check your answer</summary><div>
+<p>Voiced: high energy, low zero-crossing rate (dominated by a low-pitched periodic wave). Unvoiced: moderate energy, high zero-crossing rate (noise-like, high-frequency). Silence: very low energy (its zero-crossing rate is unreliable, since it is just the noise floor). Thresholds are chosen per recording, relative to its loudest frames, which is the logic of §7.4.</p>
+</div></details>
+</div>
+
 
 <p>A frame-level voicing decision uses features from earlier chapters: frame energy (Chapter 0, RMS in dB), zero-crossing
 rate (noise crosses zero far more often than a low-pitched voiced sound), the height of the normalised autocorrelation
@@ -227,6 +273,13 @@ right.</p>
 </ul>
 
 <h2>Exercises</h2>
+<div class="exercise">
+<div class="eh"><span class="n">7.0</span><span class="ti">Scaffolded: see the source and the filter in one frame</span><span class="lvl">one hint</span></div>
+<div class="eb"><p>Generate a synthetic vowel with <code>source_filter_vowel(120, [(700, 80), (1220, 90), (2600, 120)], 16000, 16000)</code> (in <code>vdd/dsp.py</code>), take one 32 ms frame,
+and plot on the same axes: its log magnitude spectrum, and the log magnitude response of a 16th-order LPC filter fitted to it.</p>
+<details class="reveal"><summary>The one hint</summary><div><p>Get the coefficients with <code>levinson(autocorr(frame * window, 16), 16)</code> from <code>vdd/dsp.py</code>; the filter is 1 / A(e<sup>jω</sup>), so evaluate it with <code>scipy.signal.freqz(1, a, worN=512, fs=16000)</code> and add a constant gain to line the two curves up. The spectrum shows harmonics every 120 Hz; the LPC curve is the smooth envelope through their tops with peaks near 700, 1,220 and 2,600 Hz.</p></div></details>
+</div></div>
+
 
 <div class="exercise">
 <div class="eh"><span class="n">7.1</span><span class="ti">Levinson against a direct solve</span><span class="lvl">implementation</span></div>
@@ -279,6 +332,25 @@ What bit rate is that, and what fraction of 16-bit 8 kHz PCM?</p>
 sending the model, not the waveform; the cost is the robotic, buzzy source, a vivid example of what "wrong source, right filter" sounds like.</p>
 </div></details>
 </div></div>
+
+<div class="exercise">
+<div class="eh"><span class="n">7.6</span><span class="ti">Open problem: what a voice converter must change</span><span class="lvl">on your own</span></div>
+<div class="eb"><p>Take two recordings of different speakers saying the same sentence. Using only tools from Part 0 (pitch tracking, LPC formants, spectral tilt), measure how they differ,
+then build the crudest possible "voice converter": shift pitch and scale formants of speaker A towards speaker B. Listen, then compute LFCC-based distances between your
+converted audio, A and B.</p>
+<details class="reveal"><summary>Things to consider</summary><div>
+<p>Changing F0 and scaling the formant envelope gets surprisingly far perceptually, but the result will carry clear processing traces (smeared harmonics, wrong breathiness,
+phase discontinuities). Listing them is a good preview of Chapter 8: modern converters exist precisely to remove each of those traces, and detectors look for whatever remains.</p>
+</div></details>
+</div></div>
+
+<div class="box history">
+<span class="t">End of Part 0 · what you can now do</span>
+<p style="margin-bottom:0">You started from "sound is air being pushed". You can now turn a recording into samples, spectra, spectrograms, mel and linear filterbanks,
+cepstra, constant-Q features and an LPC model of the voice, and you know which choices in each step keep or destroy the evidence a detector needs. The rest of the
+course assumes exactly this foundation. From Part I on, chapters are written at the "on your own" level throughout; whenever a DSP idea comes back, they link to the
+section of Part 0 where it was built, so you can return to the slower explanation at any time.</p>
+</div>
 
 <h2>Sources &amp; further reading</h2>
 <ul class="tiny">

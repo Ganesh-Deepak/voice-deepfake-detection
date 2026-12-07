@@ -58,9 +58,11 @@ Most of the headline numbers do trace to real papers. Several claims, however, a
    XLSR+SLS (the Arena's best average) and XLSR-AASIST, fine-tune the whole encoder. Parameter-efficient tuning helps on small
    in-domain sets and saves memory. Chapter 25 also notes that it does not save forward compute.
 
-6. **"Pellav2/3 use an RMS fallback for clips shorter than 0.4 s" and "trim trailing digital silence."** We could not confirm either
-   on the Pellav3 card. Chapter 24 says only what our own meter does for short clips (an ungated mean square) and asks for the same
-   rule in training and test.
+6. **"Pellav2/3 use an RMS fallback for clips shorter than 0.4 s" and "trim trailing digital silence."** *Corrected in a later pass.* The
+   model card does not mention the fallback, but Pellav3's released inference code does: below 0.4 s, or when the gated measure is
+   undefined, it uses the RMS level minus 0.691 dB. So the gap analysis was right about the fallback. There is no trailing-silence
+   trimming of the audio; only the w2v-BERT filterbank path drops trailing exact zeros. Chapter 24 now quotes the released pipeline
+   step by step.
 
 7. **Explainability numbers:**
    - GDice/F1 of about 9–13 for Grad-CAM/SHAP versus about 48–57 for diffusion segmentation (`ADDSegDiff`, `SpecSegDiff`), `GATR`.
@@ -111,12 +113,17 @@ Most of the headline numbers do trace to real papers. Several claims, however, a
 | Chapters 24–27 | `course/` | Part VI, "Production and the 2026 Frontier" |
 | `pyproject.toml`, CI | root, `.github/workflows/ci.yml` | CI runs the numeric tests and the UI checks |
 
+**Added in a second pass:**
+
+- **SLS, Nes2Net-X and Pellav3's dual-view head as NumPy forward passes** (`vdd/backends.py`), transcribed from the authors' released
+  code rather than the papers. Parameter counts: SLS 23,399,429; Nes2Net-X 511,014; Pellav3 head 1,105,228. With the two encoders, the
+  Pellav3 count reconciles exactly with the 1,544,093,452 forward-path parameters printed by its code. Note that the Nes2Net repository's
+  released models use WavLM-Large and target singing-voice detection; the speech configurations live in a separate repository.
+- **Real codecs** (`vdd/codecs.py`): G.711 μ/A, G.726, GSM-FR, G.722, Opus and MP3 through ffmpeg, plus packet loss. AMR-NB/WB, G.729
+  and EVS have no encoder in stock ffmpeg; the module lists their reference implementations instead of approximating them.
+
 **Not done, and why:**
 
-- **SLS, Nes2Net and dual-view blocks as NumPy forward passes.** They are described with shapes in Chapter 25. Their exact layer
-  definitions should be taken from released code before they are encoded in tests.
-- **A codec simulation spec.** Real AMR, G.729 and EVS need the reference codecs or ffmpeg. An approximation in NumPy would teach the
-  wrong artifacts.
 - **A PyTorch/ONNX streaming example.** It is out of scope for a dependency-free reference package; it could go in a separate
   `examples/` folder.
 - **A `LICENSE` file.** Choosing a license is the repository owner's decision.
